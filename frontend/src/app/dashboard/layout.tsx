@@ -13,7 +13,9 @@ import {
   AlertCircle,
   Loader2,
   Info,
-  UserRound
+  UserRound,
+  Mail,
+  Check
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useMatrixStore, Room, User } from "@/store/matrixStore";
@@ -36,6 +38,7 @@ export default function DashboardLayout({
   // Store variables
   const currentUser = useMatrixStore((state) => state.currentUser);
   const rooms = useMatrixStore((state) => state.rooms);
+  const invitedRooms = useMatrixStore((state) => state.invitedRooms);
   const users = useMatrixStore((state) => state.users);
   const isConnecting = useMatrixStore((state) => state.isConnecting);
   const connectionMode = useMatrixStore((state) => state.connectionMode);
@@ -48,6 +51,11 @@ export default function DashboardLayout({
   const [newRoomName, setNewRoomName] = React.useState("");
   const [createRoomError, setCreateRoomError] = React.useState("");
   const [isCreatingRoom, setIsCreatingRoom] = React.useState(false);
+  const [joinRoomIdInput, setJoinRoomIdInput] = React.useState("");
+  const [joinRoomError, setJoinRoomError] = React.useState("");
+  const [isJoiningRoomId, setIsJoiningRoomId] = React.useState(false);
+  const [inviteActionRoomId, setInviteActionRoomId] = React.useState<string | null>(null);
+  const [inviteListError, setInviteListError] = React.useState("");
   const [searchQuery, setSearchQuery] = React.useState("");
   const [showStatusDropdown, setShowStatusDropdown] = React.useState(false);
   const [startDmModalOpen, setStartDmModalOpen] = React.useState(false);
@@ -171,6 +179,21 @@ export default function DashboardLayout({
     }
   };
 
+  const roomHref = (room: Pick<Room, "id" | "type">) =>
+    room.type === "dm"
+      ? `/dashboard/dm/${encodeURIComponent(room.id)}`
+      : `/dashboard/c/${encodeURIComponent(room.id)}`;
+
+  const isRouteActive = (room: Pick<Room, "id" | "type">) => {
+    const prefix = room.type === "dm" ? "/dashboard/dm/" : "/dashboard/c/";
+    if (!pathname.startsWith(prefix)) return false;
+    try {
+      return decodeURIComponent(pathname.slice(prefix.length)) === room.id;
+    } catch {
+      return pathname.slice(prefix.length) === room.id;
+    }
+  };
+
   const handleCreateRoom = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newRoomName.trim() || isCreatingRoom) return;
@@ -181,11 +204,59 @@ export default function DashboardLayout({
       setNewRoomName("");
       setCreateModalOpen(false);
       setActiveRoomId(newRoom.id);
-      router.push(`/dashboard/c/${newRoom.id}`);
+      router.push(roomHref(newRoom));
     } catch (error) {
       setCreateRoomError(error instanceof Error ? error.message : "Matrix could not create this room.");
     } finally {
       setIsCreatingRoom(false);
+    }
+  };
+
+  const handleJoinRoomById = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!joinRoomIdInput.trim() || isJoiningRoomId) return;
+    setIsJoiningRoomId(true);
+    setJoinRoomError("");
+    try {
+      const joined = await matrixService.joinRoom(joinRoomIdInput);
+      setJoinRoomIdInput("");
+      setCreateModalOpen(false);
+      setActiveRoomId(joined.id);
+      router.push(roomHref(joined));
+      setMobileSidebarOpen(false);
+    } catch (error) {
+      setJoinRoomError(error instanceof Error ? error.message : "Matrix could not join this room.");
+    } finally {
+      setIsJoiningRoomId(false);
+    }
+  };
+
+  const handleAcceptInvitation = async (roomId: string) => {
+    if (inviteActionRoomId) return;
+    setInviteActionRoomId(roomId);
+    setInviteListError("");
+    try {
+      const joined = await matrixService.acceptInvitation(roomId);
+      setActiveRoomId(joined.id);
+      router.push(roomHref(joined));
+      setMobileSidebarOpen(false);
+    } catch (error) {
+      setInviteListError(error instanceof Error ? error.message : "Could not accept this invitation.");
+    } finally {
+      setInviteActionRoomId(null);
+    }
+  };
+
+  const handleDeclineInvitation = async (roomId: string) => {
+    if (inviteActionRoomId) return;
+    setInviteActionRoomId(roomId);
+    setInviteListError("");
+    try {
+      await matrixService.declineInvitation(roomId);
+    } catch (error) {
+      setInviteListError(error instanceof Error ? error.message : "Could not decline this invitation.");
+    } finally {
+      setInviteActionRoomId(null);
     }
   };
 
@@ -211,7 +282,7 @@ export default function DashboardLayout({
       setDmError("");
       setStartDmModalOpen(false);
       setActiveRoomId(dmRoom.id);
-      router.push(`/dashboard/dm/${dmRoom.id}`);
+      router.push(roomHref(dmRoom));
     } catch (err) {
       console.error("Failed to start DM:", err);
       setDmError(err instanceof Error ? err.message : "Failed to open a Matrix direct message.");
@@ -365,6 +436,65 @@ export default function DashboardLayout({
 
       {/* Navigation Lists */}
       <div className="flex-1 overflow-y-auto py-4 px-3 space-y-5 custom-scrollbar text-sm">
+        {/* PENDING INVITATIONS SECTION */}
+        {(invitedRooms.length > 0 || inviteListError) && (
+          <div className="space-y-2">
+            <div className="flex items-center justify-between px-2 py-1 text-xs font-bold uppercase tracking-wider text-primary">
+              <span className="flex items-center gap-1.5">
+                <Mail className="size-3.5" />
+                Pending Invitations
+              </span>
+              <span className="px-1.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold">
+                {invitedRooms.length}
+              </span>
+            </div>
+
+            {inviteListError && (
+              <p role="alert" className="px-2 text-xs text-destructive">{inviteListError}</p>
+            )}
+
+            <div className="space-y-1.5">
+              {invitedRooms.map((invite) => {
+                const isBusy = inviteActionRoomId === invite.roomId;
+                return (
+                  <div
+                    key={invite.roomId}
+                    className="rounded-lg border border-primary/25 bg-primary/5 p-2.5 space-y-2"
+                  >
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-foreground truncate" title={invite.name}>
+                        {invite.name}
+                      </p>
+                      <p className="text-[11px] text-muted-foreground truncate" title={invite.inviter || invite.roomId}>
+                        {invite.inviter ? `From ${invite.inviter}` : invite.roomId}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={Boolean(inviteActionRoomId)}
+                        onClick={() => void handleAcceptInvitation(invite.roomId)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md bg-primary px-2 py-1 text-[11px] font-semibold text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        {isBusy ? <Loader2 className="size-3 animate-spin" /> : <Check className="size-3" />}
+                        Join
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(inviteActionRoomId)}
+                        onClick={() => void handleDeclineInvitation(invite.roomId)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md border border-border bg-background px-2 py-1 text-[11px] font-semibold text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-50"
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {/* CHANNELS SECTION */}
         <div className="space-y-2">
           <div className="flex items-center justify-between px-2 py-1 text-xs font-bold uppercase tracking-wider text-muted-foreground/80">
@@ -385,13 +515,13 @@ export default function DashboardLayout({
               </span>
             ) : (
               filteredChannels.map((room) => {
-                const isActive = pathname === `/dashboard/c/${room.id}`;
+                const isActive = isRouteActive(room);
                 return (
                   <button
                     key={room.id}
                     onClick={() => {
                       setActiveRoomId(room.id);
-                      router.push(`/dashboard/c/${room.id}`);
+                      router.push(roomHref(room));
                       setMobileSidebarOpen(false);
                     }}
                     className={cn(
@@ -444,13 +574,13 @@ export default function DashboardLayout({
               </span>
             ) : (
               filteredDMs.map((room) => {
-                const isActive = pathname === `/dashboard/dm/${room.id}`;
+                const isActive = isRouteActive(room);
                 return (
                   <button
                     key={room.id}
                     onClick={() => {
                       setActiveRoomId(room.id);
-                      router.push(`/dashboard/dm/${room.id}`);
+                      router.push(roomHref(room));
                       setMobileSidebarOpen(false);
                     }}
                     className={cn(
@@ -622,40 +752,68 @@ export default function DashboardLayout({
         )}
       </div>
 
-      {/* Create Room Modal */}
+      {/* Create / Join Room Modal */}
       <Modal
         isOpen={createModalOpen}
-        onClose={() => setCreateModalOpen(false)}
-        title="Create New Channel"
+        onClose={() => {
+          setCreateModalOpen(false);
+          setCreateRoomError("");
+          setJoinRoomError("");
+        }}
+        title="Create or Join Channel"
         footer={
           <>
             <Button variant="outline" onClick={() => setCreateModalOpen(false)}>
               Cancel
             </Button>
-            <Button variant="default" type="submit" form="create-channel-form" disabled={isCreatingRoom}>
+            <Button variant="default" type="submit" form="create-channel-form" disabled={isCreatingRoom || isJoiningRoomId}>
               {isCreatingRoom ? "Creating…" : "Create Channel"}
             </Button>
           </>
         }
       >
-        <form id="create-channel-form" onSubmit={handleCreateRoom} className="space-y-4 font-sans">
-          {createRoomError && <p role="alert" className="text-xs text-destructive">{createRoomError}</p>}
-          <div className="space-y-1.5">
-            <label className="text-sm font-semibold text-foreground/90">
-              Channel Name
-            </label>
-            <Input
-              type="text"
-              placeholder="Enter channel name"
-              value={newRoomName}
-              onChange={(e) => setNewRoomName(e.target.value)}
-              required
-              className="h-10 text-sm"
-            />
-          </div>
+        <div className="space-y-5 font-sans">
+          <form id="create-channel-form" onSubmit={handleCreateRoom} className="space-y-4">
+            {createRoomError && <p role="alert" className="text-xs text-destructive">{createRoomError}</p>}
+            <div className="space-y-1.5">
+              <label className="text-sm font-semibold text-foreground/90">
+                Create a New Channel
+              </label>
+              <Input
+                type="text"
+                placeholder="Enter channel name"
+                value={newRoomName}
+                onChange={(e) => setNewRoomName(e.target.value)}
+                required
+                className="h-10 text-sm"
+              />
+            </div>
 
-          <p className="text-xs text-muted-foreground">The installed Matrix bridge creates a named room. Topic and encryption controls are unavailable in this bridge version.</p>
-        </form>
+            <p className="text-xs text-muted-foreground">The installed Matrix bridge creates a named room. Topic and encryption controls are unavailable in this bridge version.</p>
+          </form>
+
+          <div className="h-px bg-border" />
+
+          <form onSubmit={handleJoinRoomById} className="space-y-3">
+            <label className="text-sm font-semibold text-foreground/90 block">
+              Or Join Existing Room by ID / Alias
+            </label>
+            {joinRoomError && <p role="alert" className="text-xs text-destructive">{joinRoomError}</p>}
+            <div className="flex gap-2">
+              <Input
+                type="text"
+                placeholder="!roomid:server or #alias:server"
+                value={joinRoomIdInput}
+                onChange={(e) => { setJoinRoomIdInput(e.target.value); setJoinRoomError(""); }}
+                disabled={isJoiningRoomId}
+                className="h-10 text-sm flex-1"
+              />
+              <Button type="submit" variant="outline" disabled={isJoiningRoomId || !joinRoomIdInput.trim()}>
+                {isJoiningRoomId ? "Joining…" : "Join"}
+              </Button>
+            </div>
+          </form>
+        </div>
       </Modal>
 
       {/* Start Direct Message Modal */}

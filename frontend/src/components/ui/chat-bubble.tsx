@@ -3,7 +3,7 @@ import { ShieldCheck, FileText, Download, Copy, Check, Loader2 } from "lucide-re
 import { cn } from "@/lib/utils";
 import { Avatar } from "./avatar";
 import { matrixService } from "@/services/matrixService";
-import { mediaBytesMatchMime, safeHttpUrl, safeMediaMime } from "@/services/matrixPayload.mjs";
+import { detectSafeImageMime, fileTypeLabel, inferSafeFileMime, mediaBytesMatchMime, safeHttpUrl, safeMediaMime } from "@/services/matrixPayload.mjs";
 
 interface ChatBubbleProps {
   senderName: string;
@@ -59,7 +59,9 @@ export function ChatBubble({
       matrixService.getMedia(mediaSource).then((bytes) => {
         if (!isMounted) return;
         try {
-          const supportedMime = safeMediaMime(type, mimeType);
+          const supportedMime = type === "image"
+            ? (safeMediaMime("image", mimeType) || detectSafeImageMime(bytes))
+            : (safeMediaMime("file", mimeType) || inferSafeFileMime(fileName || "", mimeType));
           if (!supportedMime || !mediaBytesMatchMime(bytes, supportedMime)) {
             throw new Error("Matrix media content did not match a supported file type.");
           }
@@ -86,7 +88,7 @@ export function ChatBubble({
         if (objectUrl) URL.revokeObjectURL(objectUrl);
       };
     }
-  }, [safeFileUrl, mediaSource, mimeType, type, mediaAttempt]);
+  }, [safeFileUrl, mediaSource, mimeType, type, fileName, mediaAttempt]);
 
   const formatTime = (ts: number) => {
     return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -197,11 +199,11 @@ export function ChatBubble({
                 {loadingMedia ? <Loader2 className="size-5 animate-spin" /> : <FileText className="size-5.5" />}
               </div>
               <div className="flex flex-col min-w-[110px] flex-1 max-w-[240px]">
-                <span className="text-sm font-medium truncate text-foreground" title={fileName}>
-                  {fileName || "Document.pdf"}
+                <span className="text-sm font-medium truncate text-foreground" title={fileName || "attachment"}>
+                  {fileName || "Attachment"}
                 </span>
                 <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-semibold">
-                  {mediaError || (loadingMedia ? "Loading media…" : "PDF Document")}
+                  {mediaError || (loadingMedia ? "Loading media…" : fileTypeLabel(mimeType, fileName))}
                 </span>
               </div>
               {mediaError && (
@@ -209,14 +211,14 @@ export function ChatBubble({
               )}
               <a
                 href={resolvedUrl || "#"}
-                download={fileName || "document.pdf"}
+                download={fileName || "attachment"}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className={cn(
                   "p-1.5 hover:bg-muted/50 rounded-md text-muted-foreground hover:text-foreground transition-colors shrink-0",
                   (!resolvedUrl || loadingMedia) && "pointer-events-none opacity-40"
                 )}
-                title={`Download ${fileName || "document.pdf"}`}
+                title={`Download ${fileName || "attachment"}`}
               >
                 <Download className="size-4.5" />
               </a>

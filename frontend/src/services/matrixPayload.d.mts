@@ -14,6 +14,7 @@ export interface NormalizedPresence {
 }
 
 export interface NormalizedBridgeMessage {
+  eventId?: string;
   roomId: string;
   senderId: string;
   body: string;
@@ -32,8 +33,16 @@ export interface NormalizedBridgeRoom {
   directUserId?: string;
 }
 
+export interface NormalizedInvitedRoom {
+  roomId: string;
+  name: string;
+  inviter?: string;
+  isDirect?: boolean;
+}
+
 export function isMatrixUserId(value: unknown): boolean;
 export function isMatrixRoomId(value: unknown): boolean;
+export function isMatrixEventId(value: unknown): boolean;
 export function safeHttpUrl(value: unknown): string | undefined;
 export function normalizeDirectoryResponse(payload: unknown): NormalizedDirectoryUser[];
 export function normalizePresenceResponse(payload: unknown): NormalizedPresence;
@@ -42,8 +51,13 @@ export function normalizeMessageEvent(payload: unknown): NormalizedBridgeMessage
 export function parseHistoryResponse(raw: string, roomId: string): { messages: NormalizedBridgeMessage[]; hasMore: boolean };
 export function parseJoinedRooms(raw: string): NormalizedBridgeRoom[];
 export function parseDirectMessages(raw: string): NormalizedBridgeRoom[];
+export function parseInvitedRoomsFromSync(payload: unknown, currentUserId?: string): NormalizedInvitedRoom[];
+export function applyInviteSyncDelta(existingInvites: NormalizedInvitedRoom[], payload: unknown, currentUserId?: string): NormalizedInvitedRoom[];
 export function stableMessageId(message: NormalizedBridgeMessage): string;
 export function sortMessages<T extends { id: string; timestamp: number }>(messages: T[]): T[];
 export function mergeUniqueMessages<T extends { id: string; timestamp: number }>(existing: T[], incoming: T[]): T[];
+export function inferSafeFileMime(fileName: string, mimeType?: string): string | undefined;
 export function safeMediaMime(type: BridgeMessageType, mimeType?: string): string | undefined;
+export function detectSafeImageMime(bytes: Uint8Array): string | undefined;
+export function fileTypeLabel(mimeType?: string, fileName?: string): string;
 export function mediaBytesMatchMime(bytes: Uint8Array, mimeType: string): boolean;

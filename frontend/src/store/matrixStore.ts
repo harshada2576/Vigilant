@@ -1,14 +1,16 @@
 import { create } from "zustand";
-import type { MatrixMessage, MatrixPresence, MatrixRoom, MatrixSyncError, MatrixSyncStatus, MatrixUser } from "../types/matrix";
+import type { MatrixInvitedRoom, MatrixMessage, MatrixPresence, MatrixRoom, MatrixSyncError, MatrixSyncStatus, MatrixUser } from "../types/matrix";
 import { mergeUniqueMessages, sortMessages } from "../services/matrixPayload.mjs";
 
 export type User = MatrixUser;
 export type Room = MatrixRoom;
+export type InvitedRoom = MatrixInvitedRoom;
 export type Message = MatrixMessage;
 
 interface MatrixState {
   currentUser: User | null;
   rooms: Room[];
+  invitedRooms: InvitedRoom[];
   messages: Record<string, Message[]>; // roomId -> messages
   hasMoreMessages: Record<string, boolean>; // roomId -> boolean
   typingUsers: Record<string, string[]>; // roomId -> array of userIds typing
@@ -22,6 +24,8 @@ interface MatrixState {
   // Actions
   setCurrentUser: (user: User | null) => void;
   setRooms: (rooms: Room[]) => void;
+  setInvitedRooms: (invitedRooms: InvitedRoom[]) => void;
+  removeInvitedRoom: (roomId: string) => void;
   addRoom: (room: Room) => void;
   leaveRoom: (roomId: string) => void;
   setActiveRoomId: (roomId: string | null) => void;
@@ -42,6 +46,7 @@ interface MatrixState {
 export const useMatrixStore = create<MatrixState>((set) => ({
   currentUser: null,
   rooms: [],
+  invitedRooms: [],
   messages: {},
   hasMoreMessages: {},
   typingUsers: {},
@@ -53,6 +58,10 @@ export const useMatrixStore = create<MatrixState>((set) => ({
   connectionMode: "disconnected",
 
   setCurrentUser: (user) => set({ currentUser: user }),
+  setInvitedRooms: (invitedRooms) => set({ invitedRooms }),
+  removeInvitedRoom: (roomId) => set((state) => ({
+    invitedRooms: state.invitedRooms.filter((r) => r.roomId !== roomId),
+  })),
   setRooms: (rooms) => set(() => {
     // Deduplicate channels: keep first occurrence of each room ID
     const seen = new Set<string>();
@@ -180,6 +189,7 @@ export const useMatrixStore = create<MatrixState>((set) => ({
   reset: () => set({
     currentUser: null,
     rooms: [],
+    invitedRooms: [],
     messages: {},
     hasMoreMessages: {},
     typingUsers: {},

@@ -11,15 +11,17 @@ import {
   Loader2,
   X,
   FileText,
-  AlertCircle
+  AlertCircle,
+  LogOut
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { cn } from "@/lib/utils";
 import { useMatrixStore, User } from "@/store/matrixStore";
 import { matrixService } from "@/services/matrixService";
 import { ChatBubble } from "@/components/ui/chat-bubble";
 import { Button } from "@/components/ui/button";
 import { Modal } from "@/components/ui/modal";
-import { safeMediaMime } from "@/services/matrixPayload.mjs";
+import { inferSafeFileMime, isMatrixEventId, safeMediaMime } from "@/services/matrixPayload.mjs";
 import { Input } from "@/components/ui/input";
 
 interface ChatWindowProps {
@@ -27,12 +29,37 @@ interface ChatWindowProps {
 }
 
 const EMPTY_MESSAGES: ReturnType<typeof useMatrixStore.getState>["messages"][string] = [];
+const EMPTY_TYPING_USERS: string[] = [];
+const TYPING_STOP_DELAY_MS = 4000;
+const TYPING_REFRESH_INTERVAL_MS = 10000;
+const ACCEPTED_FILE_TYPES = [
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/avif",
+  "application/pdf",
+  ".txt",
+  ".csv",
+  ".md",
+  ".json",
+  ".rtf",
+  ".doc",
+  ".docx",
+  ".xls",
+  ".xlsx",
+  ".ppt",
+  ".pptx",
+  ".zip",
+  ".gz",
+  ".tar",
+].join(",");
 
 interface PendingAttachment {
   file: File;
   name: string;
   isImage: boolean;
-  fileUrl: string;
+  previewUrl?: string;
   mimeType: string;
 }
 
@@ -72,10 +99,12 @@ function formatDateDivider(timestamp: number): string {
 }
 
 export function ChatWindow({ roomId }: ChatWindowProps) {
+  const router = useRouter();
   const currentUser = useMatrixStore((state) => state.currentUser);
   const rooms = useMatrixStore((state) => state.rooms);
   const allMessages = useMatrixStore((state) => state.messages);
   const users = useMatrixStore((state) => state.users);
+  const roomTypingUsers = useMatrixStore((state) => state.typingUsers[roomId] ?? EMPTY_TYPING_USERS);
 
   // States
   const [drafts, setDrafts] = React.useState<Record<string, string>>({});
@@ -102,6 +131,8 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
   const [inviteError, setInviteError] = React.useState("");
   const [inviteSuccess, setInviteSuccess] = React.useState("");
   const [isInviting, setIsInviting] = React.useState(false);
+  const [isLeaving, setIsLeaving] = React.useState(false);
+  const [leaveError, setLeaveError] = React.useState("");
 
   // Refs
   const messagesEndRef = React.useRef<HTMLDivElement>(null);
@@ -109,11 +140,50 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const textareaRef = React.useRef<HTMLTextAreaElement>(null);
   const lastMessageIdRef = React.useRef<string | null>(null);
+  const lastReadEventIdRef = React.useRef<Record<string, string>>({});
   const isSendingRef = React.useRef(false);
   const isLoadingMoreRef = React.useRef(false);
   const currentRoomIdRef = React.useRef(roomId);
   const mountedRef = React.useRef(false);
-  const fileReaderRef = React.useRef<FileReader | null>(null);
+  const typingActiveRef = React.useRef(false);
+  const typingStopTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastTypingSentAtRef = React.useRef(0);
+  const objectUrlsRef = React.useRef<Set<string>>(new Set());
+
+  const revokePreviewUrl = React.useCallback((url?: string) => {
+    if (!url) return;
+    URL.revokeObjectURL(url);
+    objectUrlsRef.current.delete(url);
+  }, []);
+
+  const stopTyping = React.useCallback((targetRoomId: string) => {
+    if (typingStopTimerRef.current) {
+      clearTimeout(typingStopTimerRef.current);
+      typingStopTimerRef.current = null;
+    }
+    if (typingActiveRef.current) {
+      typingActiveRef.current = false;
+      lastTypingSentAtRef.current = 0;
+      void matrixService.sendTypingNotice(targetRoomId, false).catch(() => {});
+    }
+  }, []);
+
+  const notifyTyping = React.useCallback((targetRoomId: string, hasContent: boolean) => {
+    if (!hasContent) {
+      stopTyping(targetRoomId);
+      return;
+    }
+    const now = Date.now();
+    if (!typingActiveRef.current || now - lastTypingSentAtRef.current >= TYPING_REFRESH_INTERVAL_MS) {
+      typingActiveRef.current = true;
+      lastTypingSentAtRef.current = now;
+      void matrixService.sendTypingNotice(targetRoomId, true).catch(() => {});
+    }
+    if (typingStopTimerRef.current) clearTimeout(typingStopTimerRef.current);
+    typingStopTimerRef.current = setTimeout(() => {
+      stopTyping(targetRoomId);
+    }, TYPING_STOP_DELAY_MS);
+  }, [stopTyping]);
 
   // Find active room metadata
   const room = rooms.find((r) => r.id === roomId);
@@ -124,16 +194,23 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
   const hasMore = useMatrixStore((state) => state.hasMoreMessages[roomId] ?? true);
 
   React.useEffect(() => {
+    const previousRoomId = currentRoomIdRef.current;
+    if (previousRoomId && previousRoomId !== roomId) {
+      stopTyping(previousRoomId);
+    }
     currentRoomIdRef.current = roomId;
-  }, [roomId]);
+  }, [roomId, stopTyping]);
 
   React.useEffect(() => {
     mountedRef.current = true;
+    const urls = objectUrlsRef.current;
     return () => {
       mountedRef.current = false;
-      if (fileReaderRef.current?.readyState === FileReader.LOADING) fileReaderRef.current.abort();
+      stopTyping(currentRoomIdRef.current);
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
     };
-  }, []);
+  }, [stopTyping]);
 
   // Fetch initial 20 messages whenever room changes
   React.useEffect(() => {
@@ -199,6 +276,7 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
   };
 
   // Auto-scroll to bottom only when a new message is appended or room is loaded
+  // Also send read receipt when the bridge provides a genuine Matrix event ID
   React.useEffect(() => {
     const currentLastMessage = messages[messages.length - 1];
     const currentLastId = currentLastMessage ? currentLastMessage.id : null;
@@ -207,7 +285,18 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
       lastMessageIdRef.current = currentLastId;
       messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
     }
-  }, [messages]);
+
+    const latestEventId = currentLastMessage?.eventId;
+    if (
+      latestEventId &&
+      isMatrixEventId(latestEventId) &&
+      currentLastMessage.senderId !== currentUser?.id &&
+      lastReadEventIdRef.current[roomId] !== latestEventId
+    ) {
+      lastReadEventIdRef.current[roomId] = latestEventId;
+      void matrixService.markAsRead(roomId, latestEventId).catch(() => {});
+    }
+  }, [messages, roomId, currentUser?.id]);
 
   const handleSend = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -219,19 +308,21 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
     setSendFailure(null);
     setSendAcceptedRooms((current) => ({ ...current, [roomId]: false }));
     try {
+      stopTyping(roomId);
       if (pendingFile) {
         const buffer = await pendingFile.file.arrayBuffer();
         const fileData = new Uint8Array(buffer);
 
         await matrixService.sendMessage(
           roomId,
-          text.trim() || (pendingFile.isImage ? "" : `Attachment: ${pendingFile.name}`),
+          text.trim() || (pendingFile.isImage ? "" : pendingFile.name),
           pendingFile.isImage ? "image" : "file",
           pendingFile.name,
-          pendingFile.fileUrl,
+          pendingFile.previewUrl,
           fileData,
           pendingFile.mimeType
         );
+        revokePreviewUrl(pendingFile.previewUrl);
         setPendingFile(null);
         setText("");
       } else {
@@ -266,45 +357,40 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
     const file = e.target.files?.[0];
     if (!file || !room) return;
 
-    const isImage = safeMediaMime("image", file.type) !== undefined;
-    const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+    const imageMime = safeMediaMime("image", file.type);
+    const fileMime = imageMime ? undefined : inferSafeFileMime(file.name, file.type);
 
-    if (!isImage && !isPdf) {
-      setSendFailure({ roomId, message: "Supported images are JPEG, PNG, GIF, WebP, or AVIF. PDF files are also allowed." });
-      return;
-    }
-    if (isPdf && !file.name.toLowerCase().endsWith(".pdf")) {
-      setSendFailure({ roomId, message: "PDF attachments must use a .pdf file name." });
+    if (!imageMime && !fileMime) {
+      setSendFailure({
+        roomId,
+        message: "Unsupported or blocked file type. Allowed: images (JPEG, PNG, GIF, WebP, AVIF), PDF, TXT, CSV, MD, JSON, Office docs, and ZIP/TAR/GZIP archives.",
+      });
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
     if (file.size > 25 * 1024 * 1024) {
       setSendFailure({ roomId, message: "Attachments must be 25 MB or smaller." });
+      if (fileInputRef.current) fileInputRef.current.value = "";
       return;
     }
 
     setSendFailure(null);
-    if (fileReaderRef.current?.readyState === FileReader.LOADING) fileReaderRef.current.abort();
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (!mountedRef.current) return;
-      const fileUrl = reader.result as string;
-      if (typeof fileUrl !== "string") {
-        setSendFailure({ roomId, message: "The attachment could not be read. Please select it again." });
-        return;
-      }
-      setPendingFile({
-        file,
-        name: file.name,
-        isImage,
-        fileUrl,
-        mimeType: isPdf ? "application/pdf" : file.type,
-      });
-    };
-    reader.onerror = () => {
-      if (mountedRef.current) setSendFailure({ roomId, message: "The attachment could not be read. Please select it again." });
-    };
-    fileReaderRef.current = reader;
-    reader.readAsDataURL(file);
+    if (pendingFile?.previewUrl) revokePreviewUrl(pendingFile.previewUrl);
+
+    const isImage = Boolean(imageMime);
+    let previewUrl: string | undefined;
+    if (isImage) {
+      previewUrl = URL.createObjectURL(file);
+      objectUrlsRef.current.add(previewUrl);
+    }
+
+    setPendingFile({
+      file,
+      name: file.name,
+      isImage,
+      previewUrl,
+      mimeType: imageMime || fileMime || "application/octet-stream",
+    });
 
     if (fileInputRef.current) fileInputRef.current.value = "";
   };
@@ -369,6 +455,30 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
       setIsInviting(false);
     }
   };
+
+  const handleLeaveRoom = async () => {
+    if (isLeaving) return;
+    setIsLeaving(true);
+    setLeaveError("");
+    try {
+      stopTyping(roomId);
+      await matrixService.leaveRoom(roomId);
+      setMembersOpen(false);
+      router.push("/dashboard");
+    } catch (error) {
+      setLeaveError(error instanceof Error ? error.message : "Could not leave this room.");
+    } finally {
+      setIsLeaving(false);
+    }
+  };
+
+  const activeTypingLabels = roomTypingUsers
+    .filter((id) => id.toLowerCase() !== currentUser?.id?.toLowerCase())
+    .map((id) => {
+      const matched = users.find((u) => u.id.toLowerCase() === id.toLowerCase());
+      if (matched) return matched.name;
+      return id.startsWith("@") ? id.slice(1).split(":")[0] : id;
+    });
 
   const isComposing = isSending;
 
@@ -524,18 +634,27 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
             )}
           </div>
         )}
+        {activeTypingLabels.length > 0 && (
+          <p role="status" className="mb-2 text-xs text-primary flex items-center gap-1.5 animate-pulse">
+            <span>
+              {activeTypingLabels.length === 1
+                ? `${activeTypingLabels[0]} is typing…`
+                : `${activeTypingLabels.join(", ")} are typing…`}
+            </span>
+          </p>
+        )}
         {isSending ? (
           <p role="status" className="mb-2 text-xs text-muted-foreground">Sending to Matrix…</p>
         ) : sendAcceptedRooms[roomId] ? (
-          <p role="status" className="mb-2 text-xs text-muted-foreground">Matrix accepted the send request. Delivery receipts are not exposed by the installed bridge.</p>
+          <p role="status" className="mb-2 text-xs text-muted-foreground">Message accepted by Matrix.</p>
         ) : null}
         {/* Pending file preview bar */}
         {pendingFile && (
           <div className="mb-2 p-2.5 rounded-lg border border-primary/30 bg-primary/10 flex items-center justify-between">
             <div className="flex items-center gap-2.5 min-w-0">
-              {pendingFile.isImage ? (
+              {pendingFile.isImage && pendingFile.previewUrl ? (
                 // eslint-disable-next-line @next/next/no-img-element
-                <img src={pendingFile.fileUrl} alt="preview" className="size-10 rounded object-cover border border-border" />
+                <img src={pendingFile.previewUrl} alt="preview" className="size-10 rounded object-cover border border-border" />
               ) : (
                 <div className="size-10 rounded bg-primary/20 flex items-center justify-center text-primary font-bold text-xs">
                   <FileText className="size-5" />
@@ -543,12 +662,15 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
               )}
               <div className="flex flex-col min-w-0">
                 <span className="text-xs font-bold text-foreground truncate">{pendingFile.name}</span>
-                <span className="text-[10px] text-muted-foreground">{isSending ? "Sending attachment to Matrix…" : "Ready to send. Click Send or press Enter."}</span>
+                <span className="text-[10px] text-muted-foreground">{isSending ? "Sending attachment to Matrix…" : `${pendingFile.mimeType} · Ready to send.`}</span>
               </div>
             </div>
             <button
               type="button"
-              onClick={() => setPendingFile(null)}
+              onClick={() => {
+                revokePreviewUrl(pendingFile.previewUrl);
+                setPendingFile(null);
+              }}
               className="p-1 hover:bg-muted rounded text-muted-foreground hover:text-foreground"
               title="Remove attachment"
             >
@@ -564,7 +686,7 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
             onClick={handleAttachClick}
             disabled={isComposing}
             className="p-2.5 bg-muted/30 hover:bg-muted border border-border hover:border-border/80 text-muted-foreground hover:text-foreground rounded-lg transition-all disabled:opacity-50 disabled:cursor-not-allowed"
-            title="Attach file (Images/PDFs only)"
+            title="Attach image or file (max 25 MB)"
           >
             <Paperclip className="size-4.5" />
           </button>
@@ -574,7 +696,7 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
             ref={fileInputRef}
             onChange={handleFileChange}
             className="hidden"
-            accept="image/*,application/pdf"
+            accept={ACCEPTED_FILE_TYPES}
           />
 
           {/* Auto-growing textarea */}
@@ -585,7 +707,11 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
               "Send message..."
             }
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              const nextValue = e.target.value;
+              setText(nextValue);
+              notifyTyping(roomId, nextValue.trim().length > 0);
+            }}
             onKeyDown={handleKeyDown}
             disabled={isComposing}
             className={cn(
@@ -626,6 +752,21 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
               {isInviting ? "Inviting…" : "Invite"}
             </Button>
           </form>
+          <div className="h-px bg-border" />
+          <div className="space-y-2">
+            {leaveError && <p role="alert" className="text-xs text-destructive">{leaveError}</p>}
+            <Button
+              type="button"
+              variant="destructive"
+              size="sm"
+              disabled={isLeaving}
+              onClick={() => void handleLeaveRoom()}
+              className="flex items-center gap-1.5"
+            >
+              <LogOut className="size-4" />
+              {isLeaving ? "Leaving…" : "Leave Room"}
+            </Button>
+          </div>
         </div>
       </Modal>
     </div>

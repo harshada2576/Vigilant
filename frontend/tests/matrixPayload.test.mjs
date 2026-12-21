@@ -1,7 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  applyInviteSyncDelta,
+  detectSafeImageMime,
   displayStatusForPresence,
+  fileTypeLabel,
+  inferSafeFileMime,
+  isMatrixEventId,
   isMatrixRoomId,
   isMatrixUserId,
   mediaBytesMatchMime,
@@ -11,6 +16,7 @@ import {
   normalizePresenceResponse,
   parseDirectMessages,
   parseHistoryResponse,
+  parseInvitedRoomsFromSync,
   parseJoinedRooms,
   safeHttpUrl,
   safeMediaMime,
@@ -78,6 +84,18 @@ test("sync events reject malformed records and ignore unsupported message types"
   assert.equal(normalizeMessageEvent({
     room_id: "!room:example.org", sender: "@alice:example.org", body: "voice", timestamp: 1, message_type: "audio",
   }), undefined);
+  const textWithNullOptionals = normalizeMessageEvent({
+    room_id: "!v62XuIANTzHccEYWd7uA9Zywx2fZfi5yqS0O1KZPW38",
+    sender: "@alice:example.org",
+    body: "hello",
+    timestamp: 1700000000000,
+    message_type: "text",
+    media_source: null,
+    mime_type: null,
+  });
+  assert.equal(textWithNullOptionals.body, "hello");
+  assert.equal(textWithNullOptionals.mediaSource, undefined);
+  assert.equal(textWithNullOptionals.mimeType, undefined);
   assert.throws(() => normalizeMessageEvent({ room_id: "!room:example.org", sender: "not-id", body: "x", timestamp: 1, message_type: "text" }), /invalid sender/);
 });
 
@@ -117,9 +135,14 @@ test("media MIME types are constrained to the UI-supported formats", () => {
 
 test("Matrix room identifiers are strictly validated", () => {
   assert.equal(isMatrixRoomId("!room:example.org"), true);
+  assert.equal(isMatrixRoomId("!v62XuIANTzHccEYWd7uA9Zywx2fZfi5yqS0O1KZPW38"), true);
+  assert.equal(isMatrixRoomId("!"), false);
+  assert.equal(isMatrixRoomId("!:example.org"), false);
+  assert.equal(isMatrixRoomId("!room:"), false);
   assert.equal(isMatrixRoomId("#alias:example.org"), false);
   assert.equal(isMatrixRoomId("room:example.org"), false);
   assert.equal(isMatrixRoomId("!room:example.org\n"), false);
+  assert.equal(isMatrixRoomId("!room id"), false);
   assert.equal(isMatrixRoomId(null), false);
   assert.equal(isMatrixRoomId(123), false);
 });
@@ -172,4 +195,109 @@ test("sortMessages orders deterministically by timestamp then message ID", () =>
   const m3 = { id: "c", timestamp: 50 };
   const sorted = sortMessages([m1, m2, m3]);
   assert.deepEqual(sorted, [m3, m2, m1]);
+});
+
+test("Matrix event IDs are validated and preferred over fingerprints", () => {
+  assert.equal(isMatrixEventId("$abc123:example.org"), true);
+  assert.equal(isMatrixEventId("$v12EventIdWithoutColon"), true);
+  assert.equal(isMatrixEventId("event:example.org"), false);
+  assert.equal(isMatrixEventId("$bad\nid"), false);
+
+  const withEventId = normalizeMessageEvent({
+    event_id: "$real_event_id",
+    room_id: "!room:example.org",
+    sender: "@alice:example.org",
+    body: "hello",
+    timestamp: 100,
+    message_type: "text",
+  });
+  assert.equal(withEventId.eventId, "$real_event_id");
+  assert.equal(stableMessageId(withEventId), "$real_event_id");
+});
+
+test("parseInvitedRoomsFromSync extracts valid room invites, names, inviters, and DM flag", () => {
+  const invites = parseInvitedRoomsFromSync({
+    rooms: {
+      invite: {
+        "!chan:example.org": {
+          invite_state: {
+            events: [
+              { type: "m.room.name", content: { name: "Security Team" } },
+              { type: "m.room.member", state_key: "@bob:example.org", sender: "@alice:example.org", content: { membership: "invite", is_direct: false } },
+            ],
+          },
+        },
+        "!dmroom123": {
+          invite_state: {
+            events: [
+              { type: "m.room.member", state_key: "@bob:example.org", sender: "@alice:example.org", content: { membership: "invite", is_direct: true } },
+            ],
+          },
+        },
+        "not-a-room-id": { invite_state: { events: [] } },
+      },
+    },
+  }, "@bob:example.org");
+  assert.deepEqual(invites, [
+    { roomId: "!chan:example.org", name: "Security Team", inviter: "@alice:example.org", isDirect: false },
+    { roomId: "!dmroom123", name: "alice", inviter: "@alice:example.org", isDirect: true },
+  ]);
+  assert.deepEqual(parseInvitedRoomsFromSync({ rooms: {} }, "@bob:example.org"), []);
+  assert.throws(() => parseInvitedRoomsFromSync(null, "@bob:example.org"), /invalid response/);
+});
+
+test("non-PDF safe file types are supported while active executable types are blocked", () => {
+  assert.equal(inferSafeFileMime("notes.txt", "text/plain"), "text/plain");
+  assert.equal(inferSafeFileMime("report.docx", ""), "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+  assert.equal(inferSafeFileMime("archive.zip", "application/zip"), "application/zip");
+  assert.equal(inferSafeFileMime("evil.html", "text/html"), undefined);
+  assert.equal(inferSafeFileMime("icon.svg", "image/svg+xml"), undefined);
+  assert.equal(inferSafeFileMime("script.js", "application/javascript"), undefined);
+  assert.equal(inferSafeFileMime("payload.exe", "application/octet-stream"), undefined);
+
+  assert.equal(fileTypeLabel("text/plain", "notes.txt"), "Text File");
+  assert.equal(fileTypeLabel("application/zip", "archive.zip"), "ZIP Archive");
+  assert.equal(fileTypeLabel("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "doc.docx"), "Word Document");
+  assert.equal(fileTypeLabel("application/pdf", "doc.pdf"), "PDF Document");
+  assert.equal(fileTypeLabel(undefined, "data.csv"), "CSV Spreadsheet");
+
+  assert.equal(mediaBytesMatchMime(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), "application/zip"), true);
+  assert.equal(mediaBytesMatchMime(new Uint8Array([0x00, 0x01, 0x02, 0x03]), "application/zip"), false);
+  assert.equal(mediaBytesMatchMime(new TextEncoder().encode("hello"), "text/plain"), true);
+  assert.equal(mediaBytesMatchMime(new Uint8Array([0x1f, 0x8b, 0x08]), "application/gzip"), true);
+});
+
+test("applyInviteSyncDelta adds new invites and removes joined or left rooms", () => {
+  const initial = [
+    { roomId: "!r1:example.org", name: "Room 1", inviter: "@alice:example.org", isDirect: false },
+  ];
+  const updated = applyInviteSyncDelta(initial, {
+    rooms: {
+      join: { "!r1:example.org": {} },
+      invite: {
+        "!r2:example.org": {
+          invite_state: {
+            events: [
+              { type: "m.room.member", state_key: "@bob:example.org", sender: "@carol:example.org", content: { membership: "invite", is_direct: true } },
+            ],
+          },
+        },
+      },
+    },
+  }, "@bob:example.org");
+  assert.deepEqual(updated, [
+    { roomId: "!r2:example.org", name: "carol", inviter: "@carol:example.org", isDirect: true },
+  ]);
+  const afterLeave = applyInviteSyncDelta(updated, { rooms: { leave: { "!r2:example.org": {} } } }, "@bob:example.org");
+  assert.deepEqual(afterLeave, []);
+});
+
+test("detectSafeImageMime identifies allowed raster images from bytes when mime_type is omitted", () => {
+  assert.equal(detectSafeImageMime(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), "image/png");
+  assert.equal(detectSafeImageMime(new Uint8Array([0xff, 0xd8, 0xff, 0xe0])), "image/jpeg");
+  assert.equal(detectSafeImageMime(new TextEncoder().encode("GIF89a...")), "image/gif");
+  assert.equal(detectSafeImageMime(new TextEncoder().encode("RIFF....WEBP")), "image/webp");
+  assert.equal(detectSafeImageMime(new TextEncoder().encode("....ftypavif")), "image/avif");
+  assert.equal(detectSafeImageMime(new TextEncoder().encode("<svg></svg>")), undefined);
+  assert.equal(detectSafeImageMime(new TextEncoder().encode("<html></html>")), undefined);
 });

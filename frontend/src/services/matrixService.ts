@@ -13,7 +13,10 @@ import { useMatrixStore, User, Room, Message } from "../store/matrixStore";
 import type { MatrixBridge } from "@seucra/matrix-sdk-bridge";
 import type { MatrixPresenceSnapshot } from "../types/matrix";
 import {
+  applyInviteSyncDelta,
   displayStatusForPresence,
+  inferSafeFileMime,
+  isMatrixEventId,
   isMatrixRoomId,
   isMatrixUserId,
   mediaBytesMatchMime,
@@ -115,6 +118,32 @@ async function getBridgeInstance(): Promise<MatrixBridge> {
 class MatrixService {
   private isInitialised = false;
   private authGeneration = 0;
+  private inviteSyncSince: string | null = null;
+  private roomRefreshTimers: ReturnType<typeof setTimeout>[] = [];
+  private roomRefreshInterval: ReturnType<typeof setInterval> | null = null;
+
+  private clearRoomRefreshTimers(): void {
+    for (const timer of this.roomRefreshTimers) clearTimeout(timer);
+    this.roomRefreshTimers = [];
+    if (this.roomRefreshInterval) {
+      clearInterval(this.roomRefreshInterval);
+      this.roomRefreshInterval = null;
+    }
+  }
+
+  private scheduleRoomRefresh(bridge: MatrixBridge, generation: number): void {
+    this.clearRoomRefreshTimers();
+    const isCurrent = () => bridgeInstance === bridge && generation === this.authGeneration;
+    const refresh = () => {
+      if (!isCurrent()) return;
+      void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), isCurrent, true).catch(() => {});
+      void this.fetchInvitedRooms(true).catch(() => {});
+    };
+    for (const delayMs of [600, 1800, 4000, 8000]) {
+      this.roomRefreshTimers.push(setTimeout(refresh, delayMs));
+    }
+    this.roomRefreshInterval = setInterval(refresh, 10000);
+  }
 
   private ensureCurrentOperation(generation: number): void {
     if (generation !== this.authGeneration) throw new Error("This Matrix session operation was cancelled.");
@@ -182,6 +211,7 @@ class MatrixService {
         // Rooms are populated from bridge after sync settles
         await this.fetchRoomsFromBridge(bridge, store, () => generation === this.authGeneration);
         this.ensureCurrentOperation(generation);
+        this.scheduleRoomRefresh(bridge, generation);
         store.setConnectionMode("authenticated");
         store.setConnectionError(null);
       } catch (e) {
@@ -217,10 +247,11 @@ class MatrixService {
   private registerCallbacks(bridge: MatrixBridge) {
     if (bridgesWithCallbacks.has(bridge)) return;
     bridgesWithCallbacks.add(bridge);
-    bridge.on_message((jsonMsg: string) => {
+    bridge.on_message((jsonMsg: string | unknown) => {
       try {
         if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
-        const msg = normalizeMessageEvent(JSON.parse(jsonMsg));
+        const parsed = typeof jsonMsg === "string" ? JSON.parse(jsonMsg) : jsonMsg;
+        const msg = normalizeMessageEvent(parsed);
         if (!msg) return;
 
         // Always read LIVE store state
@@ -238,6 +269,7 @@ class MatrixService {
 
         const message: Message = {
           id: messageId,
+          eventId: msg.eventId,
           roomId: msg.roomId,
           senderId: msg.senderId,
           senderName,
@@ -250,8 +282,17 @@ class MatrixService {
         };
 
         liveStore.addMessage(msg.roomId, message);
-      } catch {
-        console.error("[MatrixBridge] Ignored an invalid message event from the bridge.");
+        if (!liveStore.rooms.some((r) => r.id === msg.roomId)) {
+          const generation = this.authGeneration;
+          void this.fetchRoomsFromBridge(
+            bridge,
+            useMatrixStore.getState(),
+            () => bridgeInstance === bridge && generation === this.authGeneration,
+            true
+          ).catch(() => {});
+        }
+      } catch (err) {
+        console.error("[MatrixBridge] Ignored an invalid message event from the bridge:", err);
       }
     });
 
@@ -279,12 +320,13 @@ class MatrixService {
           const data = typeof jsonTyping === "string" ? JSON.parse(jsonTyping) : jsonTyping;
           if (!data || typeof data !== "object") return;
           const roomId = (data as { room_id?: string; roomId?: string }).room_id || (data as { roomId?: string }).roomId;
-          const userIds = Array.isArray((data as { user_ids?: string[] }).user_ids)
-            ? (data as { user_ids: string[] }).user_ids
-            : Array.isArray((data as { userIds?: string[] }).userIds)
-              ? (data as { userIds: string[] }).userIds
+          const rawUserIds = Array.isArray((data as { user_ids?: unknown[] }).user_ids)
+            ? (data as { user_ids: unknown[] }).user_ids
+            : Array.isArray((data as { userIds?: unknown[] }).userIds)
+              ? (data as { userIds: unknown[] }).userIds
               : [];
-          if (typeof roomId === "string") {
+          const userIds = rawUserIds.filter((id): id is string => isMatrixUserId(id));
+          if (typeof roomId === "string" && isMatrixRoomId(roomId)) {
             useMatrixStore.getState().setTypingUsers(roomId, userIds);
           }
         } catch {
@@ -301,7 +343,8 @@ class MatrixService {
   async fetchRoomsFromBridge(
     bridge: MatrixBridge,
     store: ReturnType<typeof useMatrixStore.getState>,
-    isCurrent: () => boolean = () => true
+    isCurrent: () => boolean = () => true,
+    quiet = false
   ) {
     try {
       const rawChannels = await bridge.list_joined_rooms();
@@ -314,8 +357,9 @@ class MatrixService {
 
       const allRooms = [...bridgeChannels, ...bridgeDMs];
       if (isCurrent()) store.setRooms(allRooms);
+      void this.fetchInvitedRooms(true).catch(() => {});
     } catch (err) {
-      if (isCurrent()) {
+      if (!quiet && isCurrent()) {
         store.setConnectionMode("error");
         store.setSyncStatus("error");
         store.setConnectionError({
@@ -357,6 +401,7 @@ class MatrixService {
     }
     await this.fetchRoomsFromBridge(bridge, store, () => generation === this.authGeneration);
     this.ensureCurrentOperation(generation);
+    this.scheduleRoomRefresh(bridge, generation);
     store.setConnectionMode("authenticated");
     store.setConnectionError(null);
     this.isInitialised = true;
@@ -460,6 +505,7 @@ class MatrixService {
     const store = useMatrixStore.getState();
     ++this.authGeneration;
     ++bridgeInitializationGeneration;
+    this.clearRoomRefreshTimers();
     const bridge = bridgeInstance;
     const failures: string[] = [];
     if (bridge) {
@@ -481,6 +527,7 @@ class MatrixService {
     } finally {
       store.reset();
       this.isInitialised = false;
+      this.inviteSyncSince = null;
       bridgeInstance = null;
       bridgeInitialization = null;
     }
@@ -489,6 +536,7 @@ class MatrixService {
 
   destroy() {
     this.isInitialised = false;
+    this.clearRoomRefreshTimers();
   }
 
   // ---------------------------------------------------------------------------
@@ -543,6 +591,7 @@ class MatrixService {
 
       store.addRoom(newRoom);
       store.setMessages(roomId, []);
+      void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), () => bridgeInstance === bridge, true).catch(() => {});
       return newRoom;
     }
 
@@ -580,6 +629,107 @@ class MatrixService {
     await bridge.invite_user(roomId, userId);
   }
 
+  async joinRoom(roomIdOrAlias: string): Promise<Room> {
+    const target = roomIdOrAlias.trim();
+    if (!isMatrixRoomId(target) && !/^#[^:\s]+:.+$/.test(target)) {
+      throw new Error("Enter a valid Matrix room ID (!room:server) or room alias (#room:server).");
+    }
+    const bridge = this.requireAuthenticatedBridge();
+    const joinedId = await bridge.join_room(target);
+    const resolvedRoomId = isMatrixRoomId(joinedId) ? joinedId : (isMatrixRoomId(target) ? target : "");
+    if (!resolvedRoomId) {
+      throw new Error("Matrix joined the room but returned an invalid room ID.");
+    }
+    const store = useMatrixStore.getState();
+    store.removeInvitedRoom(resolvedRoomId);
+    await this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), () => bridgeInstance === bridge, true).catch(() => {});
+    const matched = useMatrixStore.getState().rooms.find((r) => r.id === resolvedRoomId);
+    if (matched) return matched;
+    const fallbackRoom: Room = {
+      id: resolvedRoomId,
+      name: resolvedRoomId,
+      type: "channel",
+      members: [],
+      memberListAvailable: false,
+    };
+    useMatrixStore.getState().addRoom(fallbackRoom);
+    return fallbackRoom;
+  }
+
+  async acceptInvitation(roomId: string): Promise<Room> {
+    if (!isMatrixRoomId(roomId)) throw new Error("Cannot accept an invitation with an invalid Matrix room ID.");
+    const inviteMeta = useMatrixStore.getState().invitedRooms.find((inv) => inv.roomId === roomId);
+    const room = await this.joinRoom(roomId);
+    if (inviteMeta?.isDirect && room.type !== "dm") {
+      const dmRoom: Room = {
+        ...room,
+        type: "dm",
+        name: inviteMeta.name || room.name,
+        directUserId: inviteMeta.inviter,
+        members: inviteMeta.inviter ? [inviteMeta.inviter] : room.members,
+      };
+      useMatrixStore.getState().setRooms(
+        useMatrixStore.getState().rooms.map((r) => (r.id === room.id ? dmRoom : r))
+      );
+      return dmRoom;
+    }
+    return room;
+  }
+
+  async declineInvitation(roomId: string): Promise<void> {
+    if (!isMatrixRoomId(roomId)) throw new Error("Cannot decline an invitation with an invalid Matrix room ID.");
+    const bridge = this.requireAuthenticatedBridge();
+    await bridge.leave_room(roomId);
+    useMatrixStore.getState().removeInvitedRoom(roomId);
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEMPORARY DIRECT HTTP EXCEPTION — published bridge 0.1.5 has no
+  // list_invited_rooms() export. Uses a minimal filtered /sync snapshot.
+  // ---------------------------------------------------------------------------
+
+  async fetchInvitedRooms(quiet = false): Promise<void> {
+    const store = useMatrixStore.getState();
+    const sessionData = this.getSessionData();
+    if (!sessionData.accessToken || !store.currentUser) return;
+    const filter = JSON.stringify({
+      presence: { not_types: ["*"] },
+      account_data: { not_types: ["*"] },
+      room: {
+        timeline: { limit: 0 },
+        ephemeral: { not_types: ["*"] },
+        account_data: { not_types: ["*"] },
+        state: { types: ["m.room.name", "m.room.member"] },
+      },
+    });
+    const sinceParam = this.inviteSyncSince
+      ? `&since=${encodeURIComponent(this.inviteSyncSince)}`
+      : "";
+    try {
+      const payload = await this.fetchMatrix(
+        `/_matrix/client/v3/sync?timeout=0&set_presence=offline${sinceParam}&filter=${encodeURIComponent(filter)}`,
+        {},
+        "Matrix pending invitations",
+      );
+      const nextBatch = typeof payload === "object" && payload !== null && "next_batch" in payload &&
+        typeof (payload as { next_batch?: unknown }).next_batch === "string"
+        ? (payload as { next_batch: string }).next_batch
+        : null;
+      const liveStore = useMatrixStore.getState();
+      if (liveStore.currentUser?.id === store.currentUser.id) {
+        const nextInvites = applyInviteSyncDelta(
+          sinceParam ? liveStore.invitedRooms : [],
+          payload,
+          store.currentUser.id,
+        );
+        liveStore.setInvitedRooms(nextInvites);
+        if (nextBatch) this.inviteSyncSince = nextBatch;
+      }
+    } catch (err) {
+      if (!quiet) throw err;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Messaging
   // ---------------------------------------------------------------------------
@@ -610,13 +760,14 @@ class MatrixService {
     if (type === "image" && (!mimeType?.startsWith("image/") || mimeType === "image/svg+xml")) {
       throw new Error("Only supported raster image attachments can be sent.");
     }
-    if (type === "file" && (mimeType !== "application/pdf" || !fileName?.toLowerCase().endsWith(".pdf"))) {
-      throw new Error("Only PDF attachments are supported.");
+    const resolvedFileMime = type === "file" && fileName
+      ? inferSafeFileMime(fileName, mimeType)
+      : undefined;
+    if (type === "file" && !resolvedFileMime) {
+      throw new Error("This file type is not supported or is blocked for security reasons.");
     }
-    if (type === "file" && fileData && new TextDecoder().decode(fileData.subarray(0, 5)) !== "%PDF-") {
-      throw new Error("The selected file does not contain a valid PDF signature.");
-    }
-    if (fileData && mimeType && !mediaBytesMatchMime(fileData, mimeType)) {
+    const validationMime = type === "file" ? resolvedFileMime : mimeType;
+    if (fileData && validationMime && !mediaBytesMatchMime(fileData, validationMime)) {
       throw new Error("The attachment content does not match its declared media type.");
     }
 
@@ -628,10 +779,8 @@ class MatrixService {
         const mime = safeMediaMime("image", mimeType);
         if (!mime) throw new Error("Only JPEG, PNG, GIF, WebP, and AVIF image attachments are supported.");
         return await bridge.send_image(roomId, fileData, fileName, mime);
-      } else if (type === "file" && fileData && fileName) {
-        const mime = safeMediaMime("file", mimeType);
-        if (!mime) throw new Error("Only PDF attachments are supported.");
-        return await bridge.send_file(roomId, fileData, fileName, mime);
+      } else if (type === "file" && fileData && fileName && resolvedFileMime) {
+        return await bridge.send_file(roomId, fileData, fileName, resolvedFileMime);
       }
       throw new Error("Unsupported Matrix message payload.");
     } catch (e) {
@@ -653,7 +802,7 @@ class MatrixService {
 
   async markAsRead(roomId: string, eventId: string): Promise<void> {
     if (!isMatrixRoomId(roomId)) throw new Error("This is not a valid Matrix room ID.");
-    if (!eventId || typeof eventId !== "string") throw new Error("A valid event ID is required to mark as read.");
+    if (!isMatrixEventId(eventId)) return;
     const bridge = this.requireAuthenticatedBridge();
     if (typeof bridge.mark_as_read === "function") {
       try {
@@ -681,6 +830,7 @@ class MatrixService {
       const history = parseHistoryResponse(raw, roomId);
       const messages: Message[] = history.messages.map((message) => ({
         id: stableMessageId(message),
+        eventId: message.eventId,
         roomId: message.roomId,
         senderId: message.senderId,
         senderName: message.senderId.slice(1, message.senderId.indexOf(":")),
@@ -714,6 +864,7 @@ class MatrixService {
       const history = parseHistoryResponse(raw, roomId);
       const messages: Message[] = history.messages.map((message) => ({
         id: stableMessageId(message),
+        eventId: message.eventId,
         roomId: message.roomId,
         senderId: message.senderId,
         senderName: message.senderId.slice(1, message.senderId.indexOf(":")),
@@ -834,6 +985,7 @@ class MatrixService {
     let response: Response;
     try {
       response = await fetch(`${configuredHomeserverUrl()}${path}`, {
+        cache: "no-store",
         ...init,
         headers: {
           ...init.headers,

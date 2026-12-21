@@ -50,8 +50,16 @@ export interface MatrixRoom {
   createdAt?: number;
 }
 
+export interface MatrixInvitedRoom {
+  roomId: string;
+  name: string;
+  inviter?: string;
+  isDirect?: boolean;
+}
+
 export interface MatrixMessage {
   id: string;
+  eventId?: string;
   roomId: string;
   senderId: string;
   senderName: string;

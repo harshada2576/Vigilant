@@ -35,11 +35,9 @@ frontend/.env.*
 frontend/public/*.wasm
 frontend/public/matrix_sdk_bridge_bg.wasm
 
-# Rust build artifacts
+# Rust bridge workspace (maintained externally at github.com/seucra/matrix-sdk-bridge)
+matrix-sdk-bridge/
 **/target/
-matrix-sdk-bridge/target/
-matrix-sdk-bridge/pkg/
-matrix-sdk-bridge/pkg-*/
 
 # Synapse runtime data and generated keys
 synapse/homeserver.yaml
