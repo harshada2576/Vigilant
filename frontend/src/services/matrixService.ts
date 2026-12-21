@@ -5,15 +5,24 @@
  * Uses only APIs present in the installed @seucra/matrix-sdk-bridge declarations.
  *
  * Matrix/Synapse is authoritative. Most calls use the WASM bridge; directory
- * search and presence are explicit temporary HTTP exceptions because 0.1.4
- * has no corresponding exports. sessionStorage stores only the bridge session.
+ * search and presence are explicit temporary HTTP exceptions because 0.1.6
+ * has no corresponding exports. sessionStorage is a tab-scoped cache; the
+ * persistent vault is IndexedDB (see matrixSessionStore.ts) so a full browser
+ * restart restores the same device ID and crypto store. No tokens or private
+ * keys are ever written to localStorage.
  */
 
 import { useMatrixStore, User, Room, Message } from "../store/matrixStore";
 import type { MatrixBridge } from "@seucra/matrix-sdk-bridge";
 import type { MatrixPresenceSnapshot } from "../types/matrix";
 import {
-  applyInviteSyncDelta,
+  deleteBridgeStores,
+  deleteMatrixSession,
+  loadMatrixSession,
+  loadMostRecentMatrixSession,
+  persistMatrixSession,
+} from "./matrixSessionStore";
+import {
   displayStatusForPresence,
   inferSafeFileMime,
   isMatrixEventId,
@@ -25,12 +34,34 @@ import {
   normalizePresenceResponse,
   parseDirectMessages,
   parseHistoryResponse,
+  parseInvitedRooms,
   parseJoinedRooms,
+  parseSyncStatus,
   safeMediaMime,
   stableMessageId,
 } from "./matrixPayload.mjs";
 
+const SESSION_STORAGE_KEY = "matrix_session";
+const STORE_NAME_STORAGE_KEY = "matrix_store_name";
+const SESSION_KEY_STORAGE_KEY = "matrix_session_key";
+
+function sanitizeStoreSegment(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_-]/g, "_").replace(/_+/g, "_").slice(0, 32);
+}
+
+function buildStoreName(homeserverUrl: string, username: string): string {
+  const host = (() => {
+    try {
+      return new URL(homeserverUrl).host;
+    } catch {
+      return "matrix";
+    }
+  })();
+  return `vigilant_${sanitizeStoreSegment(host)}_${sanitizeStoreSegment(username)}_${Date.now().toString(36)}`;
+}
+
 let bridgeInstance: MatrixBridge | null = null;
+let bridgeStoreName: string | null = null;
 let bridgeInitialization: Promise<MatrixBridge> | null = null;
 let bridgeInitializationGeneration = 0;
 const bridgesWithCallbacks = new WeakSet<MatrixBridge>();
@@ -72,11 +103,18 @@ function matrixUsernameFromInput(input: string): string {
  * Callers must handle errors and surface them to the UI.
  * No local fallback is permitted.
  */
-async function getBridgeInstance(): Promise<MatrixBridge> {
+async function getBridgeInstance(storeName?: string | null): Promise<MatrixBridge> {
   if (typeof window === "undefined") {
     throw new Error("Matrix WASM bridge can only run in the browser.");
   }
-  if (bridgeInstance) return bridgeInstance;
+  const requestedStore = storeName ?? null;
+  if (bridgeInstance && bridgeStoreName === requestedStore) return bridgeInstance;
+  if (bridgeInstance && bridgeStoreName !== requestedStore) {
+    try { bridgeInstance.stop_sync(); } catch {}
+    bridgeInstance = null;
+    bridgeStoreName = null;
+    bridgeInitialization = null;
+  }
   if (!bridgeInitialization) {
     const generation = bridgeInitializationGeneration;
     const initialization = (async () => {
@@ -88,13 +126,15 @@ async function getBridgeInstance(): Promise<MatrixBridge> {
         throw new Error(`WASM bridge package could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
       }
       try {
-        await wasm.default("/matrix_sdk_bridge_bg.wasm");
+        await wasm.default({ module_or_path: "/matrix_sdk_bridge_bg.wasm" });
       } catch (error) {
         throw new Error(`WASM initialization failed: ${error instanceof Error ? error.message : String(error)}`);
       }
       let bridge: MatrixBridge;
       try {
-        bridge = await wasm.MatrixBridge.init(homeserverUrl);
+        bridge = requestedStore && typeof wasm.MatrixBridge.init_with_store === "function"
+          ? await wasm.MatrixBridge.init_with_store(homeserverUrl, requestedStore)
+          : await wasm.MatrixBridge.init(homeserverUrl);
       } catch (error) {
         throw new Error(`Matrix homeserver initialization failed: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -103,6 +143,7 @@ async function getBridgeInstance(): Promise<MatrixBridge> {
         throw new Error("Matrix bridge initialization was cancelled by logout.");
       }
       bridgeInstance = bridge;
+      bridgeStoreName = requestedStore;
       return bridge;
     })().catch((error) => {
       if (bridgeInitializationGeneration === generation) bridgeInitialization = null;
@@ -118,7 +159,6 @@ async function getBridgeInstance(): Promise<MatrixBridge> {
 class MatrixService {
   private isInitialised = false;
   private authGeneration = 0;
-  private inviteSyncSince: string | null = null;
   private roomRefreshTimers: ReturnType<typeof setTimeout>[] = [];
   private roomRefreshInterval: ReturnType<typeof setInterval> | null = null;
 
@@ -156,9 +196,30 @@ class MatrixService {
     return bridgeInstance;
   }
 
-  private async persistSession(session: string, bridge: MatrixBridge): Promise<void> {
+  private writeSessionCache(session: string, storeName: string | null, key: string | null): void {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, session);
+    if (storeName) sessionStorage.setItem(STORE_NAME_STORAGE_KEY, storeName);
+    else sessionStorage.removeItem(STORE_NAME_STORAGE_KEY);
+    if (key) sessionStorage.setItem(SESSION_KEY_STORAGE_KEY, key);
+    else sessionStorage.removeItem(SESSION_KEY_STORAGE_KEY);
+  }
+
+  private clearSessionCache(): void {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    sessionStorage.removeItem(STORE_NAME_STORAGE_KEY);
+    sessionStorage.removeItem(SESSION_KEY_STORAGE_KEY);
+  }
+
+  private async persistSession(
+    session: string,
+    bridge: MatrixBridge,
+    userId: string,
+    storeName?: string | null,
+  ): Promise<void> {
+    // Tab-scoped cache: keeps the existing fast reload path and supplies the
+    // access token to the temporary directory/presence HTTP exceptions.
     try {
-      sessionStorage.setItem("matrix_session", session);
+      this.writeSessionCache(session, storeName ?? null, userId);
     } catch {
       bridge.stop_sync();
       try {
@@ -168,11 +229,30 @@ class MatrixService {
       }
       throw new Error("Matrix signed in, but this browser could not save the session. Enable session storage and sign in again.");
     }
+
+    // Persistent vault: survives a full browser restart with the exact device
+    // ID and crypto store. No tokens are written to localStorage.
+    try {
+      await persistMatrixSession({
+        key: userId,
+        session,
+        storeName: storeName ?? "",
+        userId,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      try { this.clearSessionCache(); } catch {}
+      bridge.stop_sync();
+      try { await bridge.logout(); } catch {}
+      throw new Error("Matrix signed in, but this browser could not save the session for browser restart. Enable IndexedDB and sign in again.");
+    }
   }
 
   /**
    * Called once on dashboard mount.
-   * Restores a legitimate Matrix session from sessionStorage if one exists.
+   * Restores a legitimate Matrix session from the tab cache if present, otherwise
+   * from the persistent IndexedDB vault written at sign-in. The vault preserves the
+   * exact device ID and crypto store across a full browser restart.
    * If restoration fails, retains the session so a transient network failure can be retried.
    * No local fallback — all state must originate from Synapse.
    */
@@ -188,8 +268,24 @@ class MatrixService {
     store.setConnecting(true);
 
     try {
-      // Tab-scoped — each tab has its own authenticated user
-      const savedSession = sessionStorage.getItem("matrix_session");
+      // Tab-scoped cache first — each tab keeps its own authenticated user.
+      let savedSession = sessionStorage.getItem(SESSION_STORAGE_KEY);
+      let savedStoreName = sessionStorage.getItem(STORE_NAME_STORAGE_KEY);
+
+      // A full browser restart clears sessionStorage. Recover the exact session
+      // and store name from the persistent vault and rehydrate the tab cache.
+      if (!savedSession) {
+        const savedKey = sessionStorage.getItem(SESSION_KEY_STORAGE_KEY);
+        const persisted = savedKey
+          ? await loadMatrixSession(savedKey)
+          : await loadMostRecentMatrixSession();
+        if (persisted) {
+          savedSession = persisted.session;
+          savedStoreName = persisted.storeName || null;
+          this.writeSessionCache(persisted.session, savedStoreName, persisted.userId);
+        }
+      }
+
       if (!savedSession) {
         store.setConnecting(false);
         store.setConnectionMode("disconnected");
@@ -198,16 +294,16 @@ class MatrixService {
       }
 
       try {
-        const bridge = await getBridgeInstance();
+        const bridge = await getBridgeInstance(savedStoreName);
         this.ensureCurrentOperation(generation);
         await bridge.restore_session(savedSession);
         this.ensureCurrentOperation(generation);
-        const currentUser = this.userFromSession(savedSession);
+        const currentUser = this.resolveCurrentUser(bridge, savedSession);
         store.setCurrentUser(currentUser);
         // Register callbacks BEFORE start_sync per API lifecycle doc
         this.registerCallbacks(bridge);
         bridge.start_sync();
-        store.setSyncStatus("unknown");
+        store.setSyncStatus(bridge.is_initial_sync_complete() ? "connected" : "initializing");
         // Rooms are populated from bridge after sync settles
         await this.fetchRoomsFromBridge(bridge, store, () => generation === this.authGeneration);
         this.ensureCurrentOperation(generation);
@@ -313,6 +409,33 @@ class MatrixService {
       }
     });
 
+    if (typeof bridge.on_sync_status === "function") {
+      bridge.on_sync_status((rawStatus: unknown) => {
+        try {
+          if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
+          const parsed = parseSyncStatus(rawStatus);
+          const liveStore = useMatrixStore.getState();
+          liveStore.setSyncStatus(parsed.status);
+          if (parsed.status === "error" && parsed.error) {
+            liveStore.setConnectionError({
+              phase: "sync",
+              message: parsed.error,
+              retryable: true,
+            });
+          } else if (parsed.status === "connected") {
+            liveStore.setConnectionError(null);
+            if (parsed.initialSyncComplete) {
+              const generation = this.authGeneration;
+              const isCurrent = () => bridgeInstance === bridge && generation === this.authGeneration;
+              void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), isCurrent, true).catch(() => {});
+            }
+          }
+        } catch (err) {
+          console.error("[MatrixBridge] Ignored an invalid sync status event from the bridge:", err);
+        }
+      });
+    }
+
     if (typeof bridge.on_typing === "function") {
       bridge.on_typing((jsonTyping: string | unknown) => {
         try {
@@ -355,7 +478,7 @@ class MatrixService {
       if (!isCurrent()) return;
       const bridgeDMs = parseDirectMessages(rawDMs);
 
-      const allRooms = [...bridgeChannels, ...bridgeDMs];
+      const allRooms = [...bridgeDMs, ...bridgeChannels];
       if (isCurrent()) store.setRooms(allRooms);
       void this.fetchInvitedRooms(true).catch(() => {});
     } catch (err) {
@@ -380,18 +503,17 @@ class MatrixService {
     bridge: MatrixBridge,
     session: string,
     generation: number,
+    storeName?: string | null,
   ): Promise<User> {
     const store = useMatrixStore.getState();
-    const user = this.userFromSession(session);
-    await this.persistSession(session, bridge);
+    const user = this.resolveCurrentUser(bridge, session);
+    await this.persistSession(session, bridge, user.id, storeName);
     this.ensureCurrentOperation(generation);
     store.setCurrentUser(user);
     this.registerCallbacks(bridge);
     try {
       bridge.start_sync();
-      // The published bridge has no sync lifecycle callback. A successful call
-      // only means startup was requested, not that a sync completed.
-      store.setSyncStatus("unknown");
+      store.setSyncStatus(bridge.is_initial_sync_complete() ? "connected" : "initializing");
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       store.setConnectionMode("error");
@@ -423,13 +545,14 @@ class MatrixService {
     store.setConnectionError(null);
 
     try {
-      const bridge = await getBridgeInstance();
+      const storeName = buildStoreName(configuredHomeserverUrl(), username);
+      const bridge = await getBridgeInstance(storeName);
       this.ensureCurrentOperation(generation);
       await bridge.login(username, password);
       this.ensureCurrentOperation(generation);
       const session = bridge.export_session();
       if (!session) throw new Error("Matrix login succeeded without a restorable session.");
-      return await this.finishAuthentication(bridge, session, generation);
+      return await this.finishAuthentication(bridge, session, generation, storeName);
     } catch (error) {
       if (generation === this.authGeneration) {
         store.setConnecting(false);
@@ -466,7 +589,8 @@ class MatrixService {
     store.setConnectionError(null);
 
     try {
-      const bridge = await getBridgeInstance();
+      const storeName = buildStoreName(configuredHomeserverUrl(), username);
+      const bridge = await getBridgeInstance(storeName);
       this.ensureCurrentOperation(generation);
       await bridge.register(username, password);
       this.ensureCurrentOperation(generation);
@@ -480,7 +604,7 @@ class MatrixService {
         session = bridge.export_session();
       }
       if (!session) throw new Error("Registration succeeded, but the bridge did not return a restorable session after sign-in.");
-      return await this.finishAuthentication(bridge, session, generation);
+      return await this.finishAuthentication(bridge, session, generation, storeName);
     } catch (error) {
       if (generation === this.authGeneration) {
         store.setConnecting(false);
@@ -508,6 +632,11 @@ class MatrixService {
     this.clearRoomRefreshTimers();
     const bridge = bridgeInstance;
     const failures: string[] = [];
+    let sessionKey: string | null = null;
+    try {
+      sessionKey = typeof window !== "undefined" ? sessionStorage.getItem(SESSION_KEY_STORAGE_KEY) : null;
+    } catch {}
+    const storeNameToClear = bridgeStoreName;
     if (bridge) {
       try {
         bridge.stop_sync();
@@ -519,18 +648,32 @@ class MatrixService {
       } catch (error) {
         failures.push(`Matrix remote logout failed: ${error instanceof Error ? error.message : String(error)}`);
       }
+      // Release the WASM binding so its IndexedDB connections can close before
+      // local stores are removed. Best effort: remote logout is authoritative.
+      try { bridge.free(); } catch {}
     }
     try {
-      if (typeof window !== "undefined") sessionStorage.removeItem("matrix_session");
+      if (typeof window !== "undefined") this.clearSessionCache();
     } catch {
       failures.push("The saved session could not be removed from this browser.");
     } finally {
       store.reset();
       this.isInitialised = false;
-      this.inviteSyncSince = null;
       bridgeInstance = null;
+      bridgeStoreName = null;
       bridgeInitialization = null;
     }
+
+    // Clear the persistent session vault. The bridge has no store-deletion API,
+    // so its documented IndexedDB databases are removed at the browser layer.
+    if (sessionKey) {
+      try {
+        await deleteMatrixSession(sessionKey);
+      } catch (error) {
+        failures.push(`The persistent session could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (storeNameToClear) await deleteBridgeStores(storeNameToClear);
     if (failures.length > 0) throw new Error(failures.join(" "));
   }
 
@@ -683,47 +826,15 @@ class MatrixService {
     useMatrixStore.getState().removeInvitedRoom(roomId);
   }
 
-  // ---------------------------------------------------------------------------
-  // TEMPORARY DIRECT HTTP EXCEPTION — published bridge 0.1.5 has no
-  // list_invited_rooms() export. Uses a minimal filtered /sync snapshot.
-  // ---------------------------------------------------------------------------
-
   async fetchInvitedRooms(quiet = false): Promise<void> {
     const store = useMatrixStore.getState();
-    const sessionData = this.getSessionData();
-    if (!sessionData.accessToken || !store.currentUser) return;
-    const filter = JSON.stringify({
-      presence: { not_types: ["*"] },
-      account_data: { not_types: ["*"] },
-      room: {
-        timeline: { limit: 0 },
-        ephemeral: { not_types: ["*"] },
-        account_data: { not_types: ["*"] },
-        state: { types: ["m.room.name", "m.room.member"] },
-      },
-    });
-    const sinceParam = this.inviteSyncSince
-      ? `&since=${encodeURIComponent(this.inviteSyncSince)}`
-      : "";
+    const bridge = bridgeInstance;
+    if (!bridge || !store.currentUser) return;
     try {
-      const payload = await this.fetchMatrix(
-        `/_matrix/client/v3/sync?timeout=0&set_presence=offline${sinceParam}&filter=${encodeURIComponent(filter)}`,
-        {},
-        "Matrix pending invitations",
-      );
-      const nextBatch = typeof payload === "object" && payload !== null && "next_batch" in payload &&
-        typeof (payload as { next_batch?: unknown }).next_batch === "string"
-        ? (payload as { next_batch: string }).next_batch
-        : null;
-      const liveStore = useMatrixStore.getState();
-      if (liveStore.currentUser?.id === store.currentUser.id) {
-        const nextInvites = applyInviteSyncDelta(
-          sinceParam ? liveStore.invitedRooms : [],
-          payload,
-          store.currentUser.id,
-        );
-        liveStore.setInvitedRooms(nextInvites);
-        if (nextBatch) this.inviteSyncSince = nextBatch;
+      const rawInvites = await bridge.list_invited_rooms();
+      const invites = parseInvitedRooms(rawInvites);
+      if (bridgeInstance === bridge && useMatrixStore.getState().currentUser?.id === store.currentUser.id) {
+        useMatrixStore.getState().setInvitedRooms(invites);
       }
     } catch (err) {
       if (!quiet) throw err;
@@ -907,8 +1018,8 @@ class MatrixService {
   }
 
   // ---------------------------------------------------------------------------
-  // TEMPORARY DIRECT HTTP EXCEPTION — published bridge 0.1.4 has no directory
-  // search method. Replace only after Developer A ships and verifies that API.
+  // TEMPORARY DIRECT HTTP EXCEPTION — bridge 0.1.6 has no directory search
+  // method. Replace only after upstream ships and verifies that API.
   // ---------------------------------------------------------------------------
 
   async searchUsers(query: string, limit = 20): Promise<User[]> {
@@ -931,8 +1042,8 @@ class MatrixService {
   }
 
   // ---------------------------------------------------------------------------
-  // TEMPORARY DIRECT HTTP EXCEPTION — published bridge 0.1.4 has no presence
-  // read or write methods. Replace after Developer A verifies both capabilities.
+  // TEMPORARY DIRECT HTTP EXCEPTION — bridge 0.1.6 has no presence read or
+  // write methods. Replace after upstream verifies both capabilities.
   // ---------------------------------------------------------------------------
 
   async setUserPresence(
@@ -1034,6 +1145,16 @@ class MatrixService {
     } catch {
       return {};
     }
+  }
+
+  private resolveCurrentUser(bridge: MatrixBridge, session: string): User {
+    if (typeof bridge.user_id === "function") {
+      const bridgeUserId = bridge.user_id();
+      if (bridgeUserId && isMatrixUserId(bridgeUserId)) {
+        return { id: bridgeUserId, name: bridgeUserId.slice(1, bridgeUserId.indexOf(":")) };
+      }
+    }
+    return this.userFromSession(session);
   }
 
   private userFromSession(session: string): User {

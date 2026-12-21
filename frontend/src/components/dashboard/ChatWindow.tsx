@@ -104,6 +104,7 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
   const rooms = useMatrixStore((state) => state.rooms);
   const allMessages = useMatrixStore((state) => state.messages);
   const users = useMatrixStore((state) => state.users);
+  const syncStatus = useMatrixStore((state) => state.syncStatus);
   const roomTypingUsers = useMatrixStore((state) => state.typingUsers[roomId] ?? EMPTY_TYPING_USERS);
 
   // States
@@ -212,12 +213,17 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
     };
   }, [stopTyping]);
 
-  // Fetch initial 20 messages whenever room changes
+  // Fetch initial 20 messages once the room exists in session AND initial sync completes (bridge 0.1.6 requirement)
+  const canLoadHistory = Boolean(room) && syncStatus === "connected";
   React.useEffect(() => {
+    if (!canLoadHistory) return;
     lastMessageIdRef.current = null;
     let active = true;
     matrixService.getRoomHistory(roomId, 20).then(() => {
-      if (active) setHistoryStatus({ roomId, status: "loaded" });
+      if (active) {
+        setHistoryFailure(null);
+        setHistoryStatus({ roomId, status: "loaded" });
+      }
     }).catch((error: unknown) => {
       if (active) {
         setHistoryFailure({
@@ -228,7 +234,7 @@ export function ChatWindow({ roomId }: ChatWindowProps) {
       }
     });
     return () => { active = false; };
-  }, [roomId]);
+  }, [roomId, canLoadHistory]);
 
   // Auto-resize textarea to fit content (up to ~6 lines)
   React.useEffect(() => {

@@ -51,6 +51,14 @@ export function normalizeMessageEvent(payload: unknown): NormalizedBridgeMessage
 export function parseHistoryResponse(raw: string, roomId: string): { messages: NormalizedBridgeMessage[]; hasMore: boolean };
 export function parseJoinedRooms(raw: string): NormalizedBridgeRoom[];
 export function parseDirectMessages(raw: string): NormalizedBridgeRoom[];
+export interface NormalizedSyncStatus {
+  status: "initializing" | "connected" | "syncing" | "disconnected" | "error" | "unknown";
+  initialSyncComplete: boolean;
+  error?: string;
+}
+
+export function parseInvitedRooms(raw: string): NormalizedInvitedRoom[];
+export function parseSyncStatus(raw: unknown): NormalizedSyncStatus;
 export function parseInvitedRoomsFromSync(payload: unknown, currentUserId?: string): NormalizedInvitedRoom[];
 export function applyInviteSyncDelta(existingInvites: NormalizedInvitedRoom[], payload: unknown, currentUserId?: string): NormalizedInvitedRoom[];
 export function stableMessageId(message: NormalizedBridgeMessage): string;

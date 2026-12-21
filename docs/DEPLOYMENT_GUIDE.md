@@ -26,17 +26,40 @@ Rules:
 The frontend currently consumes the published npm package:
 
 ```json
-"@seucra/matrix-sdk-bridge": "^0.1.5"
+"@seucra/matrix-sdk-bridge": "^0.1.6"
 ```
 
 During `npm install` in `frontend/`, the `postinstall` script copies `node_modules/@seucra/matrix-sdk-bridge/matrix_sdk_bridge_bg.wasm` into `frontend/public/matrix_sdk_bridge_bg.wasm`.
 
-Before upgrading to a future bridge version (e.g. `0.1.6` once published):
+Verified `0.1.6` WASM SHA-256: `9D4840B1750AA21540FD3FDD49BFA809395F9AAF70F6C0E6118ED4C6C95769B4` (`27,135,751` bytes). Both `frontend/package.json` and the root `package.json`/`package-lock.json` now pin `^0.1.6`; the stale root `^0.1.5` duplicate has been removed.
+
+Bridge `0.1.6` has no encrypted-room creation API. The create-room dialog therefore creates unencrypted rooms only. Do not deploy with an expectation of a create-encrypted toggle; see `docs/UPSTREAM_BRIDGE_REQUEST.md`.
+
+Before upgrading to any future bridge version:
 1. Verify the version exists on npm (`npm view @seucra/matrix-sdk-bridge versions`).
 2. Inspect `matrix_sdk_bridge.d.ts` for breaking changes and new exports (`list_invited_rooms`, `is_initial_sync_complete`, `event_id`, `user_id()`).
 3. Run `npm install` so `postinstall` updates `public/matrix_sdk_bridge_bg.wasm`.
 4. Confirm SHA-256 of `frontend/public/matrix_sdk_bridge_bg.wasm` matches `node_modules/@seucra/matrix-sdk-bridge/matrix_sdk_bridge_bg.wasm`.
 5. Run `npm test`, `tsc --noEmit`, `npm run lint`, and `npm run build` in `frontend/`.
+
+### Session persistence and browser storage
+
+The bridge-exported session (which includes the access token and Matrix device ID) is
+stored in a persistent IndexedDB vault (`vigilant-matrix-session` → `sessions`), alongside
+the tab-scoped `sessionStorage` cache. This preserves the exact device ID and crypto store
+across a full browser restart. **No token or private key is ever written to `localStorage`.**
+
+Operational notes:
+- Users must allow persistent browser storage for IndexedDB; clearing site data signs them
+  out by design.
+- Sharing a browser profile between users is not supported; use separate profiles so the
+  vault and crypto stores stay isolated.
+- Explicit logout calls `bridge.logout()`, removes the tab cache and vault record, and
+  best-effort attempts to delete the bridge/SDK IndexedDB databases for that store.
+  The bridge does not expose a store-deletion API, so remote token invalidation is
+  authoritative.
+- Verify the full browser-restart procedure in `docs/TESTING_GUIDE.md` section 5.2 before
+  go-live; it has not yet been rerun against a live homeserver.
 
 ---
 
@@ -111,4 +134,6 @@ Ensure:
 - [ ] No secrets appear in `git status`, `git ls-files`, browser console, or frontend bundles.
 - [ ] Open registration is disabled or protected by registration tokens.
 - [ ] Two independent production accounts can register/log in, create rooms, accept invites, exchange messages, and share images/files.
+- [ ] Full browser close/reopen restores the same session and device ID from the IndexedDB vault (testing guide §5.2), with no Matrix token in `localStorage`.
+- [ ] Encrypted rooms are understood to be unsupported by bridge `0.1.6`; upstream request tracked in `docs/UPSTREAM_BRIDGE_REQUEST.md`.
 - [ ] PostgreSQL volume (`postgres_data`) and Synapse media directory (`synapse/media_store`) are backed up.

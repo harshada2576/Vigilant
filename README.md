@@ -8,7 +8,7 @@ Vigilant is a high-performance, private corporate messaging application built on
 ## 🛠️ Technology Stack
 
 - **Frontend**: Next.js 16 (App Router), TypeScript, TailwindCSS v4, Lucide React, Zustand State Management
-- **Matrix Client Binding**: Published Rust WebAssembly Bridge (`@seucra/matrix-sdk-bridge@0.1.5`)
+- **Matrix Client Binding**: Published Rust WebAssembly Bridge (`@seucra/matrix-sdk-bridge@0.1.6`)
 - **Backend Homeserver**: Matrix Synapse (`matrixdotorg/synapse:latest`)
 - **Database**: PostgreSQL 17
 - **Media Object Store**: MinIO S3 Compatible Storage
@@ -63,27 +63,27 @@ Open **[http://localhost:3000](http://localhost:3000)** in your browser.
 
 ### 🔐 Authentication & Session Lifecycle
 - **User Registration & Login**: Credentials are submitted to the configured Matrix homeserver; registration does not set an email address or display name.
-- **Session Export & Restore**: The bridge exports and restores a genuine Matrix session from tab-scoped sessionStorage.
+- **Session Export & Restore**: The bridge exports and restores a genuine Matrix session. A persistent IndexedDB vault preserves the same device ID and crypto store across browser restarts; the tab-scoped sessionStorage copy is only a cache, and no token is written to localStorage.
 - **Backend Failure Handling**: Homeserver failures are shown to the user; Vigilant does not create local accounts, rooms, or messages as substitutes.
 
 ### 💬 Messaging & Timeline Sync
 - **Matrix Rooms & Direct Messages**: Lists rooms and direct conversations returned by the homeserver; encryption state is not exposed by the installed bridge.
 - **Dynamic 20-Message Initial Loading**: Optimized memory footprint by loading the most recent 20 messages on room mount.
 - **Scroll-Up Infinite History Pagination**: Smoothly fetches earlier messages in 20-event batches when scrolling to top, maintaining exact scroll position without layout shifts or jumping.
-- **Matrix Synchronization**: The frontend requests sync startup and receives bridge message and typing callbacks; bridge 0.1.5 does not report sync connection or completion state.
+- **Matrix Synchronization**: The frontend requests sync startup and receives bridge message, typing and `on_sync_status()` lifecycle callbacks; the UI shows real sync connection/completion state.
 - **Date Dividers & Visual Empty States**: Smart timeline date dividers (`Today`, `Yesterday`, formatted calendar dates) and rich onboarding cards for empty rooms.
 
 ### 👥 User Directory & Live Presence
-- **Matrix Homeserver Directory Search**: Debounced search uses an authenticated direct Matrix request because bridge 0.1.5 has no directory method.
+- **Matrix Homeserver Directory Search**: Debounced search uses an authenticated direct Matrix request because bridge 0.1.6 has no directory method (temporary, isolated exception).
 - **Presence Lookup and Update**: Authenticated direct Matrix presence requests remain temporary bridge exceptions; status is not a live stream and unknown is distinct from offline.
 
 ### 📄 File Sharing & Downloads
 - **Image & PDF Attachments**: Composer previews and sends supported raster images and PDF files through the bridge; upload progress is not exposed.
 - **On-Demand Matrix Media Retrieval**: Retrieves bytes through bridge `get_media()` using the opaque source returned with a Matrix message.
-- **Session Isolation**: Authentication state is kept in sessionStorage and cleared when signing out.
+- **Session Isolation**: Authentication state is kept in a per-profile IndexedDB vault with a tab-scoped sessionStorage cache; explicit sign-out clears both and the bridge's local stores.
 
 ### 🛡️ Connection Architecture Transparency
-- **Connection Status**: The UI distinguishes authenticated session from sync status; sync remains unknown because the installed bridge exposes no lifecycle callback.
+- **Connection Status**: The UI distinguishes authenticated session from real sync status reported by the bridge's lifecycle callback.
 - **Safety Safeguards**: Confirmation modals for sign-out and password visibility toggles on login/registration forms.
 
 ---

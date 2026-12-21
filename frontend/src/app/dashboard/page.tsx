@@ -43,7 +43,7 @@ export default function DashboardHome() {
         </div>
         <div className="p-5 rounded-xl border border-border bg-card/25 glass-card flex flex-col justify-between h-28">
           <span className="text-xs uppercase font-bold tracking-wider text-muted-foreground">Sync status</span>
-          <span className="text-sm font-bold text-foreground font-heading">{syncStatus === "unknown" ? "Unknown" : syncStatus}</span>
+          <span className="text-sm font-bold text-foreground font-heading capitalize">{syncStatus === "unknown" ? "Unknown" : syncStatus}</span>
         </div>
       </div>
 

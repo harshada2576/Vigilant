@@ -16,8 +16,10 @@ import {
   normalizePresenceResponse,
   parseDirectMessages,
   parseHistoryResponse,
+  parseInvitedRooms,
   parseInvitedRoomsFromSync,
   parseJoinedRooms,
+  parseSyncStatus,
   safeHttpUrl,
   safeMediaMime,
   sortMessages,
@@ -300,4 +302,33 @@ test("detectSafeImageMime identifies allowed raster images from bytes when mime_
   assert.equal(detectSafeImageMime(new TextEncoder().encode("....ftypavif")), "image/avif");
   assert.equal(detectSafeImageMime(new TextEncoder().encode("<svg></svg>")), undefined);
   assert.equal(detectSafeImageMime(new TextEncoder().encode("<html></html>")), undefined);
+});
+
+test("parseInvitedRooms validates bridge 0.1.6 list_invited_rooms JSON payload", () => {
+  const parsed = parseInvitedRooms(JSON.stringify([
+    { room_id: "!enc:matrix.seucra.tech", name: "Secret Room", inviter: "@alice:matrix.seucra.tech", is_direct: false },
+    { room_id: "!dm123", name: null, inviter: "@bob:matrix.seucra.tech", is_direct: true },
+    { room_id: "invalid-id", name: "Skip me" },
+  ]));
+  assert.deepEqual(parsed, [
+    { roomId: "!enc:matrix.seucra.tech", name: "Secret Room", inviter: "@alice:matrix.seucra.tech", isDirect: false },
+    { roomId: "!dm123", name: "bob", inviter: "@bob:matrix.seucra.tech", isDirect: true },
+  ]);
+  assert.throws(() => parseInvitedRooms("{}"), /invalid response/);
+});
+
+test("parseSyncStatus validates bridge 0.1.6 on_sync_status payloads", () => {
+  assert.deepEqual(
+    parseSyncStatus(JSON.stringify({ status: "connected", initial_sync_complete: true, error: null })),
+    { status: "connected", initialSyncComplete: true, error: undefined },
+  );
+  assert.deepEqual(
+    parseSyncStatus({ status: "error", initial_sync_complete: false, error: "Initial Sync failed" }),
+    { status: "error", initialSyncComplete: false, error: "Initial Sync failed" },
+  );
+  assert.deepEqual(
+    parseSyncStatus({ status: "weird-state", initial_sync_complete: false, error: null }),
+    { status: "unknown", initialSyncComplete: false, error: undefined },
+  );
+  assert.throws(() => parseSyncStatus(null), /invalid response/);
 });

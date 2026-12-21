@@ -85,6 +85,7 @@ export type MatrixSyncStatus =
   | "idle"
   | "initializing"
   | "authenticated"
+  | "connected"
   | "syncing"
   | "unknown"
   | "disconnected"

@@ -121,9 +121,10 @@ export const useMatrixStore = create<MatrixState>((set) => ({
   }),
   addMessage: (roomId, message) => set((state) => {
     const roomMessages = state.messages[roomId] || [];
-    // Bridge 0.1.4 does not expose Matrix event IDs, so message IDs are stable
-    // fingerprints derived at the service boundary. Do not collapse separate
-    // messages merely because their displayed text and timestamp happen to match.
+    // Message IDs are stable IDs derived at the service boundary from the real
+    // Matrix event ID when available, with a payload fingerprint fallback.
+    // Do not collapse separate messages merely because their displayed text and
+    // timestamp happen to match.
     if (roomMessages.some((m) => m.id === message.id)) {
       return {};
     }

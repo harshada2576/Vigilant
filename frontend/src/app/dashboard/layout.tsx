@@ -42,6 +42,7 @@ export default function DashboardLayout({
   const users = useMatrixStore((state) => state.users);
   const isConnecting = useMatrixStore((state) => state.isConnecting);
   const connectionMode = useMatrixStore((state) => state.connectionMode);
+  const syncStatus = useMatrixStore((state) => state.syncStatus);
   const connectionError = useMatrixStore((state) => state.connectionError);
   const setActiveRoomId = useMatrixStore((state) => state.setActiveRoomId);
 
@@ -406,24 +407,38 @@ export default function DashboardLayout({
 
         {/* Server Sync status badge */}
         <div className="flex items-center">
-          {connectionMode === "authenticated" ? (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-bold uppercase tracking-wider">
+          {connectionMode === "authenticated" && syncStatus === "connected" ? (
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
               <span className="size-2 rounded-full bg-emerald-400" />
-              <span>Signed in · Sync unknown</span>
+              <span>Synced</span>
+            </div>
+          ) : connectionMode === "authenticated" && syncStatus === "error" ? (
+            <button
+              onClick={() => setShowSyncInfoModal(true)}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-400 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap cursor-pointer"
+              title="Click for Connection Details"
+            >
+              <span className="size-2 rounded-full bg-rose-400" />
+              <span>Sync error</span>
+            </button>
+          ) : connectionMode === "authenticated" ? (
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
+              <span className="size-2 rounded-full bg-amber-400" />
+              <span>{syncStatus === "initializing" ? "Syncing" : syncStatus === "disconnected" ? "Offline" : "Connected"}</span>
             </div>
           ) : connectionMode === "connecting" ? (
-            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[10px] font-bold uppercase tracking-wider">
+            <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 border border-amber-500/30 text-amber-400 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap">
               <Loader2 className="size-3 animate-spin text-amber-400" />
               <span>Connecting</span>
             </div>
           ) : (
             <button
               onClick={() => setShowSyncInfoModal(true)}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 border border-primary/25 text-primary hover:bg-primary/20 text-[10px] font-bold uppercase tracking-wider transition-colors cursor-pointer"
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-primary/10 border border-primary/25 text-primary hover:bg-primary/20 text-[10px] font-bold uppercase tracking-wider whitespace-nowrap transition-colors cursor-pointer"
               title="Click for Connection Details"
             >
               <span className="size-2 rounded-full bg-primary" />
-              <span>{connectionMode === "error" ? "Connection error" : "Disconnected"}</span>
+              <span>{connectionMode === "error" ? "Error" : "Offline"}</span>
             </button>
           )}
         </div>
@@ -718,9 +733,19 @@ export default function DashboardLayout({
           </div>
 
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-background border border-border">
-            <span className={cn("size-2 rounded-full", connectionMode === "authenticated" ? "bg-emerald-500" : connectionMode === "connecting" ? "bg-amber-500" : "bg-zinc-500")} />
-            <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide">
-              {connectionMode === "authenticated" ? "Signed in · Sync unknown" : connectionMode === "connecting" ? "Connecting" : connectionMode === "error" ? "Connection error" : "Disconnected"}
+            <span className={cn("size-2 rounded-full", connectionMode === "authenticated" && syncStatus === "connected" ? "bg-emerald-500" : connectionMode === "connecting" || syncStatus === "initializing" ? "bg-amber-500" : syncStatus === "error" || connectionMode === "error" ? "bg-rose-500" : "bg-zinc-500")} />
+            <span className="text-[10px] font-semibold text-muted-foreground uppercase tracking-wide whitespace-nowrap">
+              {connectionMode === "authenticated" && syncStatus === "connected"
+                ? "Synced"
+                : connectionMode === "authenticated" && syncStatus === "error"
+                  ? "Sync error"
+                  : connectionMode === "authenticated" && syncStatus === "initializing"
+                    ? "Syncing"
+                    : connectionMode === "connecting"
+                      ? "Connecting"
+                      : connectionMode === "error"
+                        ? "Error"
+                        : "Offline"}
             </span>
           </div>
         </header>
@@ -954,11 +979,19 @@ export default function DashboardLayout({
             <Info className="size-5 text-primary shrink-0 mt-0.5" />
             <div className="space-y-1">
               <span className="font-semibold text-xs uppercase tracking-wide text-primary">
-                {connectionMode === "authenticated" ? "Authenticated · Sync status unknown" : connectionMode === "error" ? "Matrix connection failed" : "Disconnected from Matrix"}
+                {connectionMode === "authenticated" && syncStatus === "connected"
+                  ? "Authenticated · Sync connected"
+                  : connectionMode === "authenticated" && syncStatus === "error"
+                    ? "Authenticated · Sync error"
+                    : connectionMode === "authenticated"
+                      ? `Authenticated · Sync ${syncStatus}`
+                      : connectionMode === "error"
+                        ? "Matrix connection failed"
+                        : "Disconnected from Matrix"}
               </span>
               <p className="text-xs text-muted-foreground leading-relaxed">
-                {connectionMode === "authenticated"
-                  ? "The bridge restored an authenticated Matrix session. This bridge version does not report sync connection state, so live synchronization cannot be confirmed."
+                {connectionMode === "authenticated" && syncStatus === "connected"
+                  ? "The bridge restored an authenticated Matrix session and confirmed live synchronization."
                   : connectionError?.message || (connectionMode === "error"
                     ? "The Matrix session could not be restored. Check the homeserver configuration and retry."
                     : "Vigilant is not connected to a Matrix homeserver. Sign in to restore a valid Matrix session.")}
@@ -967,7 +1000,7 @@ export default function DashboardLayout({
           </div>
           <div className="space-y-2">
             <h4 className="font-bold text-foreground text-xs uppercase tracking-wider">Connection status</h4>
-            <p className="text-xs">Authentication is confirmed by a successful bridge session restore. A sync callback is not present in the installed bridge API.</p>
+            <p className="text-xs">Sync state is reported directly by `@seucra/matrix-sdk-bridge` v0.1.6 via `on_sync_status`.</p>
           </div>
         </div>
       </Modal>

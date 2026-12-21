@@ -250,6 +250,45 @@ export function parseDirectMessages(raw) {
   });
 }
 
+const SYNC_STATUS_VALUES = new Set(["initializing", "connected", "syncing", "disconnected", "error"]);
+
+export function parseInvitedRooms(raw) {
+  const payload = parseJson(raw, "Matrix invited rooms");
+  if (!Array.isArray(payload)) throw new Error("Matrix invited rooms returned an invalid response.");
+  return payload.flatMap((entry) => {
+    if (!isRecord(entry) || !isMatrixRoomId(entry.room_id)) return [];
+    const inviter = isMatrixUserId(entry.inviter) ? entry.inviter : undefined;
+    const isDirect = entry.is_direct === true;
+    const fallbackName = inviter && isDirect
+      ? inviter.slice(1, inviter.indexOf(":"))
+      : entry.room_id;
+    const name = typeof entry.name === "string" && entry.name.trim()
+      ? entry.name.trim()
+      : fallbackName;
+    return [{
+      roomId: entry.room_id,
+      name,
+      inviter,
+      isDirect,
+    }];
+  });
+}
+
+export function parseSyncStatus(raw) {
+  const payload = typeof raw === "string" ? parseJson(raw, "Matrix sync status") : raw;
+  if (!isRecord(payload)) {
+    throw new Error("Matrix sync status returned an invalid response.");
+  }
+  const status = typeof payload.status === "string" && SYNC_STATUS_VALUES.has(payload.status)
+    ? payload.status
+    : "unknown";
+  const initialSyncComplete = payload.initial_sync_complete === true;
+  const error = typeof payload.error === "string" && payload.error.trim()
+    ? payload.error.trim()
+    : undefined;
+  return { status, initialSyncComplete, error };
+}
+
 export function parseInvitedRoomsFromSync(payload, currentUserId) {
   if (!isRecord(payload)) {
     throw new Error("Matrix sync returned an invalid response while loading invitations.");

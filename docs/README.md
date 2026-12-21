@@ -4,6 +4,13 @@ This directory contains the technical documentation, architectural specification
 verification reports, and handoff guides for Project Vigilant. Active guides were reviewed on
 2026-11-10; dated audit and screenshot files are retained as historical evidence.
 
+> **Current state (2026-12-21):** The authoritative production-readiness records are
+> [IMPLEMENTATION_PROGRESS.md](IMPLEMENTATION_PROGRESS.md), [TESTING_GUIDE.md](TESTING_GUIDE.md),
+> [DEPLOYMENT_GUIDE.md](DEPLOYMENT_GUIDE.md) and [UPSTREAM_BRIDGE_REQUEST.md](UPSTREAM_BRIDGE_REQUEST.md).
+> Several documents below were written against bridge `0.1.5` and are retained as historical
+> design/contract snapshots; where they conflict with the current guides, the current guides win.
+> The installed/runtime bridge is `0.1.6`, and encrypted-room creation is not supported by it.
+
 ---
 
 ## Documentation Structure
@@ -11,6 +18,10 @@ verification reports, and handoff guides for Project Vigilant. Active guides wer
 ```
 docs/
 ├── README.md                                  # This documentation index
+├── IMPLEMENTATION_PROGRESS.md                 # Authoritative v0.1.6 integration & gap-closure record
+├── TESTING_GUIDE.md                           # Authoritative test commands & verification status
+├── DEPLOYMENT_GUIDE.md                        # Authoritative production deployment guide
+├── UPSTREAM_BRIDGE_REQUEST.md                 # Encrypted-room API request (blocked upstream)
 ├── README_FRONTEND.md                         # Frontend developer guide & setup instructions
 ├── startup-recommended.md                     # Verified local startup sequence
 ├── matrix-bridge-api.md                       # Legacy Cycle 1 bridge reference
