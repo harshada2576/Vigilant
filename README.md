@@ -1,175 +1,123 @@
-# Vigilant
+# Vigilant 🛡️
+> Sovereign End-to-End Encrypted Messaging Platform for Enterprise Security.
 
-> An experimental Matrix-based secure messaging platform built around modern web technologies.
-
-Vigilant is an ongoing engineering project exploring how secure messaging systems can be built on top of the Matrix protocol without reinventing the underlying communication stack. Rather than implementing a custom messaging protocol, Vigilant focuses on understanding, extending, and integrating established infrastructure while building a modular, maintainable application.
-
-The project serves both as a long-term learning initiative and as a foundation for future experimentation in backend systems, secure application design, distributed messaging, and systems programming.
+Vigilant is a high-performance, private corporate messaging application built on top of the **Matrix Open Standard Protocol**, featuring local **Megolm End-to-End Encryption (E2EE)**, Rust WebAssembly client bindings (`@seucra/matrix-sdk-bridge`), and dedicated PostgreSQL and MinIO homeserver infrastructure.
 
 ---
 
-# Why Vigilant?
+## 🛠️ Technology Stack
 
-This project began with a simple ambition: build a secure messaging application, similar in spirit to platforms like WhatsApp or Telegram.
-
-Early iterations attempted to solve too many problems independently. As the project evolved, it became clear that modern messaging platforms involve significantly more than message exchange—covering synchronization, federation, encryption, reliability, storage, and identity.
-
-Vigilant therefore shifted toward the Matrix ecosystem, allowing development to focus on application architecture and engineering rather than reimplementing an entire messaging protocol.
-
----
-
-# Current Status
-
-| Component                     | Status                        |
-| ----------------------------- | ----------------------------- |
-| Backend                       | Backend Cycle 1 Complete      |
-| Frontend                      | Active Development            |
-| Matrix SDK Bridge             | Functional                    |
-| Rust → WebAssembly Bridge     | Published as an npm package   |
-| Matrix Synapse Infrastructure | Operational                   |
-| Documentation                 | In Progress                   |
-
-This project remains under active development and should currently be considered an engineering prototype rather than a production-ready application.
+- **Frontend**: Next.js 16 (App Router), TypeScript, TailwindCSS v4, Lucide React, Zustand State Management
+- **Matrix Client Binding**: Published Rust WebAssembly Bridge (`@seucra/matrix-sdk-bridge@0.1.6`)
+- **Backend Homeserver**: Matrix Synapse (`matrixdotorg/synapse:latest`)
+- **Database**: PostgreSQL 17
+- **Media Object Store**: MinIO S3 Compatible Storage
 
 ---
 
-# Architecture Overview
+## 🚀 Quick Start Guide
 
-```text
-┌─────────────────────┐
-│     Frontend        │
-│   Next.js + React   │
-└──────────┬──────────┘
-           │
-           ▼
-┌─────────────────────┐
-│ matrix-sdk-bridge   │
-│    Rust → WASM      │
-└──────────┬──────────┘
-           │
-           ▼
-┌─────────────────────┐
-│    Matrix SDK       │
-└──────────┬──────────┘
-           │
-           ▼
-┌─────────────────────┐
-│  Matrix Synapse     │
-└──────┬────────┬─────┘
-       │        │
-       ▼        ▼
- PostgreSQL   MinIO
+### Prerequisites
+- Node.js 22+ and `npm`
+- Docker & Docker Compose
+
+### 1. Environment & Backend Infrastructure
+
+Create `frontend/.env.local` with the public URL of the Matrix homeserver:
+
+```dotenv
+NEXT_PUBLIC_HOMESERVER_URL=http://localhost:8008
 ```
 
+Do not commit this file or place passwords/access tokens in it. The URL is browser configuration, not a secret.
+
+```bash
+# Generate Synapse homeserver configuration
+cp homeserver.yaml.example synapse/homeserver.yaml
+
+# Start the verified local services
+docker compose up -d postgres synapse
+
+# Verify Synapse health endpoint
+curl http://localhost:8008/_matrix/client/versions
+```
+
+### 2. Start Frontend Application
+
+```bash
+# Navigate to frontend directory
+cd frontend
+
+# Install dependencies
+npm install
+
+# Start Next.js development server
+npm run dev
+```
+
+Open **[http://localhost:3000](http://localhost:3000)** in your browser.
+
 ---
 
-# Repository Structure
+## ✨ Key Features
 
-```text
+### 🔐 Authentication & Session Lifecycle
+- **User Registration & Login**: Credentials are submitted to the configured Matrix homeserver; registration does not set an email address or display name.
+- **Session Export & Restore**: The bridge exports and restores a genuine Matrix session. A persistent IndexedDB vault preserves the same device ID and crypto store across browser restarts; the tab-scoped sessionStorage copy is only a cache, and no token is written to localStorage.
+- **Backend Failure Handling**: Homeserver failures are shown to the user; Vigilant does not create local accounts, rooms, or messages as substitutes.
+
+### 💬 Messaging & Timeline Sync
+- **Matrix Rooms & Direct Messages**: Lists rooms and direct conversations returned by the homeserver; encryption state is not exposed by the installed bridge.
+- **Dynamic 20-Message Initial Loading**: Optimized memory footprint by loading the most recent 20 messages on room mount.
+- **Scroll-Up Infinite History Pagination**: Smoothly fetches earlier messages in 20-event batches when scrolling to top, maintaining exact scroll position without layout shifts or jumping.
+- **Matrix Synchronization**: The frontend requests sync startup and receives bridge message, typing and `on_sync_status()` lifecycle callbacks; the UI shows real sync connection/completion state.
+- **Date Dividers & Visual Empty States**: Smart timeline date dividers (`Today`, `Yesterday`, formatted calendar dates) and rich onboarding cards for empty rooms.
+
+### 👥 User Directory & Live Presence
+- **Matrix Homeserver Directory Search**: Debounced search uses an authenticated direct Matrix request because bridge 0.1.6 has no directory method (temporary, isolated exception).
+- **Presence Lookup and Update**: Authenticated direct Matrix presence requests remain temporary bridge exceptions; status is not a live stream and unknown is distinct from offline.
+
+### 📄 File Sharing & Downloads
+- **Image & PDF Attachments**: Composer previews and sends supported raster images and PDF files through the bridge; upload progress is not exposed.
+- **On-Demand Matrix Media Retrieval**: Retrieves bytes through bridge `get_media()` using the opaque source returned with a Matrix message.
+- **Session Isolation**: Authentication state is kept in a per-profile IndexedDB vault with a tab-scoped sessionStorage cache; explicit sign-out clears both and the bridge's local stores.
+
+### 🛡️ Connection Architecture Transparency
+- **Connection Status**: The UI distinguishes authenticated session from real sync status reported by the bridge's lifecycle callback.
+- **Safety Safeguards**: Confirmation modals for sign-out and password visibility toggles on login/registration forms.
+
+---
+
+Frontend setup, supported bridge APIs, known limitations, and verification are documented in [docs/README_FRONTEND.md](docs/README_FRONTEND.md), [docs/integration/FRONTEND_INTEGRATION_STATUS.md](docs/integration/FRONTEND_INTEGRATION_STATUS.md), and [docs/testing/FRONTEND_VERIFICATION_REPORT.md](docs/testing/FRONTEND_VERIFICATION_REPORT.md).
+
+
+## 🔒 Security & Secret Management
+
+Internal secrets, private keys, database passwords, and environment credentials must **never** be committed to source control:
+
+- **Git Ignored Resources**: `synapse/*.signing.key`, `synapse/*.log`, `synapse/homeserver.yaml`, `.env*`, and `.wasm` build artifacts are strictly excluded via `.gitignore`.
+- **Environment Variables**: Always store sensitive credentials (e.g., `POSTGRES_PASSWORD`, `SYNAPSE_MACAROON_SECRET_KEY`) in `.env` files or secure secret stores, referencing template variables in configuration files.
+
+---
+
+## 📂 Project Structure
+
+```
 Vigilant/
-├── frontend/
-├── infrastructure/
-├── docs/
-├── docker-compose.yml
+├── frontend/                  # Next.js 16 Application
+│   ├── src/
+│   │   ├── app/               # Next.js App Router (login, register, dashboard)
+│   │   ├── components/        # UI components & ChatWindow timeline
+│   │   ├── services/          # matrixService.ts WASM bridge & homeserver API layer
+│   │   └── store/             # Zustand state management (presence, rooms, messages)
+│   └── package.json           # Uses the published @seucra/matrix-sdk-bridge package
+├── synapse/                   # Synapse homeserver configuration
+├── matrix-sdk-bridge/         # Modular Rust WASM SDK source code & pkg output
+├── docker-compose.yml         # PostgreSQL, Synapse and optional MinIO services
+├── docs/                      # Architecture, integration, testing and operations docs
 └── README.md
 ```
 
----
-
-# Technology Stack
-
-| Area           | Technologies                             |
-| -------------- | ---------------------------------------- |
-| Frontend       | Next.js, React, TypeScript, Tailwind CSS |
-| Backend        | Rust, WebAssembly, Matrix SDK            |
-| Messaging      | Matrix Synapse                           |
-| Database       | PostgreSQL                               |
-| Object Storage | MinIO                                    |
-| Infrastructure | Docker, Docker Compose                   |
-
----
-
-# Team
-
-This project is being developed collaboratively.
-
-**Frontend**
-
-* User interface
-* User experience
-* Client-side application
-* Integration with backend services
-
-**Backend**
-
-* Rust WebAssembly bridge
-* Matrix SDK integration
-* Backend architecture
-* Infrastructure
-
----
-
-# Design Principles
-
-* Build on established open standards instead of reinventing protocols.
-* Keep components modular and loosely coupled.
-* Prioritize understanding over unnecessary complexity.
-* Learn through implementation and iteration.
-* Document architectural decisions as the project evolves.
-
----
-
-# Roadmap
-
-### Current
-
-* Improve frontend stability and user experience.
-* Continue backend refinement.
-* Expand project documentation.
-
-### Next
-
-* Complete integration testing.
-* Improve deployment workflow.
-* Expand application features.
-
-### Future
-
-* Continue exploring secure messaging concepts.
-* Improve developer experience.
-* Evaluate long-term deployment and scalability options.
-
----
-
-# Documentation
-
-Detailed documentation will gradually move into the `docs/` directory.
-
-Planned documentation includes:
-
-```text
-docs/
-├── architecture.md
-├── backend.md
-├── frontend.md
-├── api.md
-├── deployment.md
-├── decisions.md
-├── roadmap.md
-└── contributing.md
-```
-
----
-
-# Contributing
-
-The project is currently under active development and is not yet ready for external contributions.
-
-Once the architecture stabilizes, contribution guidelines and development documentation will be published.
-
----
-
-# License
-
-A project license will be added once the project reaches a stable public milestone.
-
+The current frontend verification covers PostgreSQL and Synapse. The MinIO service remains in
+Compose for the intended media-storage architecture, but its floating `latest` image is not
+part of the verified startup path; pin a supported image before relying on it.
