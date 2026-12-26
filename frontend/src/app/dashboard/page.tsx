@@ -1,95 +1,42 @@
 "use client";
 
 import * as React from "react";
-import { 
-  ShieldCheck, 
-  Terminal, 
-  Database, 
-  Key, 
-  Activity, 
-  MessageSquareCode, 
-  HelpCircle,
-  Link as LinkIcon
-} from "lucide-react";
+import { Hash, SquarePen } from "lucide-react";
 import { useMatrixStore } from "@/store/matrixStore";
+import { ShellContext } from "@/components/dashboard/ShellContext";
+import { CopyButton } from "@/components/dashboard/CopyButton";
 
 export default function DashboardHome() {
   const currentUser = useMatrixStore((state) => state.currentUser);
-  const rooms = useMatrixStore((state) => state.rooms);
-
-  const channelsCount = rooms.filter((r) => r.type === "channel").length;
-  const dmsCount = rooms.filter((r) => r.type === "dm").length;
+  const hasRooms = useMatrixStore((state) => state.rooms.length > 0);
+  const { openNewMessage, openNewRoom } = React.useContext(ShellContext);
 
   return (
-    <div className="flex-1 flex flex-col p-6 sm:p-8 overflow-y-auto custom-scrollbar select-none bg-background/50">
-      {/* Welcome Banner */}
-      <div className="space-y-3 mb-8">
-        <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight font-heading text-foreground">
-          Welcome to the Sovereign Room,{" "}
-          <span className="bg-gradient-to-r from-primary to-indigo-400 bg-clip-text text-transparent">
-            {currentUser?.name || "Member"}
-          </span>
+    <div className="scroller flex flex-1 overflow-y-auto p-8">
+      <div className="rise m-auto w-full max-w-md">
+        <h1 className="text-4xl font-semibold leading-tight">
+          {hasRooms ? "Choose a conversation." : "Start your first conversation."}
         </h1>
-        <p className="text-sm sm:text-base text-muted-foreground max-w-2xl leading-relaxed">
-          You are authenticated on the private organization homeserver. All conversations are stored on dedicated Postgres nodes and encrypted locally.
+        <p className="mt-4 text-lg leading-relaxed text-muted-foreground">
+          {hasRooms ? "Or start a new one." : "Message a colleague directly, or set up a room for a team."}
         </p>
-      </div>
-
-      {/* Quick Statistics Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
-        <div className="p-5 rounded-xl border border-border bg-card/25 glass-card flex flex-col justify-between h-28">
-          <span className="text-xs uppercase font-bold tracking-wider text-muted-foreground">Channels</span>
-          <span className="text-3xl font-extrabold text-foreground font-heading">{channelsCount}</span>
+        <div className="mt-8 flex flex-wrap gap-3">
+          <button type="button" className="pill pill-ink" onClick={() => openNewMessage()}>
+            <SquarePen className="size-4" aria-hidden="true" /> New message
+          </button>
+          <button type="button" className="pill pill-line" onClick={openNewRoom}>
+            <Hash className="size-4" aria-hidden="true" /> Create or join a room
+          </button>
         </div>
-        <div className="p-5 rounded-xl border border-border bg-card/25 glass-card flex flex-col justify-between h-28">
-          <span className="text-xs uppercase font-bold tracking-wider text-muted-foreground">Direct Chats</span>
-          <span className="text-3xl font-extrabold text-foreground font-heading">{dmsCount}</span>
-        </div>
-        <div className="p-5 rounded-xl border border-border bg-card/25 glass-card flex flex-col justify-between h-28">
-          <span className="text-xs uppercase font-bold tracking-wider text-muted-foreground">E2EE Rooms</span>
-          <span className="text-3xl font-extrabold text-primary font-heading">
-            {rooms.filter((r) => r.isEncrypted).length}
-          </span>
-        </div>
-        <div className="p-5 rounded-xl border border-border bg-card/25 glass-card flex flex-col justify-between h-28">
-          <span className="text-xs uppercase font-bold tracking-wider text-muted-foreground">Devices Verified</span>
-          <span className="text-3xl font-extrabold text-emerald-500 font-heading">1 / 1</span>
-        </div>
-      </div>
-
-      <div className="grid grid-cols-1 gap-6">
-        {/* Onboarding Tasks card */}
-        <div className="rounded-xl border border-border bg-card/15 p-6 glass-card space-y-5">
-          <h3 className="font-heading font-bold text-base text-foreground flex items-center gap-2">
-            <MessageSquareCode className="size-5 text-primary" />
-            Quick Start Guide
-          </h3>
-          <div className="space-y-4 text-sm text-muted-foreground">
-            <div className="flex gap-3">
-              <span className="flex size-6 shrink-0 items-center justify-center rounded bg-primary/10 text-primary text-xs font-bold border border-primary/20">1</span>
-              <div>
-                <h4 className="font-bold text-foreground mb-0.5">Explore Channels</h4>
-                <p className="leading-relaxed">Join public or encrypted channels in the sidebar to send text messages and documents.</p>
-              </div>
-            </div>
-
-            <div className="flex gap-3">
-              <span className="flex size-6 shrink-0 items-center justify-center rounded bg-primary/10 text-primary text-xs font-bold border border-primary/20">2</span>
-              <div>
-                <h4 className="font-bold text-foreground mb-0.5">Start Direct Messages</h4>
-                <p className="leading-relaxed">Click the + button next to Direct Messages in the sidebar to start a conversation with any user.</p>
-              </div>
-            </div>
-
-            <div className="flex gap-3">
-              <span className="flex size-6 shrink-0 items-center justify-center rounded bg-primary/10 text-primary text-xs font-bold border border-primary/20">3</span>
-              <div>
-                <h4 className="font-bold text-foreground mb-0.5">End-to-End Encryption</h4>
-                <p className="leading-relaxed">All messages inside encrypted rooms are protected locally on your device before transmission.</p>
-              </div>
+        {currentUser && (
+          <div className="mt-12 border-t pt-5">
+            <p className="text-sm text-muted-foreground">Share your Matrix ID so people can reach you.</p>
+            <div className="mt-1 flex items-center gap-2">
+              <code className="truncate text-sm font-semibold">{currentUser.id}</code>
+              <CopyButton value={currentUser.id} label="Copy your Matrix ID" />
             </div>
           </div>
-        </div>
+        )}
       </div>
     </div>
   );

@@ -1,116 +1,219 @@
 import Link from "next/link";
-import { Lock, Shield, CheckCircle2, ArrowRight, ShieldCheck } from "lucide-react";
+import { ArrowDown, ArrowUpRight, Check, FileText, Hash, Minus, UserRound } from "lucide-react";
+import { SiteFooter, SiteHeader } from "@/components/landing/SiteChrome";
+import { Manifesto } from "@/components/landing/Manifesto";
+import { Reveal } from "@/components/motion/Reveal";
+
+const CAPABILITIES = [
+  {
+    icon: UserRound,
+    title: "One to one, first",
+    body: "Find a colleague in your server's directory or enter their Matrix ID. Typing indicators, unread counts and full history come with the conversation.",
+  },
+  {
+    icon: Hash,
+    title: "Rooms for the work",
+    body: "Create a room, invite people by Matrix ID, or join one by address. Invitations wait in your sidebar until you accept or decline them.",
+  },
+  {
+    icon: FileText,
+    title: "Files where you said it",
+    body: "Images preview inline. PDFs, text, office documents and archives up to 25 MB are checked against their real contents before they are sent.",
+  },
+];
+
+const TODAY = [
+  "Your accounts, rooms and history live on the homeserver your organisation configures.",
+  "Rooms that have Matrix encryption switched on are encrypted end to end, and Vigilant labels every conversation as encrypted or not.",
+  "Sign-in tokens are never written to localStorage.",
+  "No analytics, advertising or third-party fonts in the product.",
+];
+
+const NOT_YET = [
+  "Conversations started inside Vigilant are not end-to-end encrypted by default.",
+  "No device verification or encryption key backup, so a new sign-in may not read older encrypted messages.",
+  "No voice or video calls, message search or administrator console.",
+];
+
+const AUDIENCES = [
+  ["Startups and small teams", "Start with direct messages and a few rooms. There is one screen to learn."],
+  ["Companies and organisations", "Keep the conversation record on infrastructure your own team runs and backs up."],
+  ["Schools and universities", "Give staff and students accounts on your institution's server, not on a consumer app."],
+];
 
 export default function Home() {
   return (
-    <div className="flex-1 flex flex-col bg-background text-foreground min-h-screen selection:bg-primary/30 font-sans">
-      {/* Navigation Header */}
-      <header className="px-6 h-16 flex items-center justify-between border-b border-border/40 bg-sidebar/30 backdrop-blur-md sticky top-0 z-50">
-        <div className="flex items-center gap-2">
-          <div className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary border border-primary/20">
-            <Lock className="size-5" />
-          </div>
-          <span className="font-heading text-xl font-bold tracking-tight text-foreground">
-            Vigilant
-          </span>
-        </div>
-        <div className="flex items-center gap-4">
-          <Link
-            href="/login"
-            className="text-sm font-semibold text-muted-foreground hover:text-foreground transition-colors"
-          >
-            Sign In
-          </Link>
-          <Link
-            href="/register"
-            className="px-4 py-2 rounded-lg bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition-all shadow-md shadow-primary/10"
-          >
-            Register Device
-          </Link>
-        </div>
-      </header>
+    <div className="paper min-h-dvh">
+      <SiteHeader />
 
-      {/* Hero Section */}
-      <section className="flex-1 flex flex-col justify-center px-6 py-16 md:py-24 max-w-5xl mx-auto w-full relative overflow-hidden">
-        {/* Glow decoration (Indigo/Purple accent) */}
-        <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 size-96 rounded-full bg-primary/10 blur-[100px] pointer-events-none" />
-
-        <div className="text-center space-y-6 max-w-3xl mx-auto relative z-10">
-          <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-primary/10 border border-primary/20 text-primary text-xs font-semibold uppercase tracking-wider">
-            <ShieldCheck className="size-4" />
-            Secure Corporate Messaging App
-          </div>
-          
-          <h1 className="text-4xl sm:text-6xl font-extrabold tracking-tight leading-[1.1] font-heading">
-            Secure corporate chat,{" "}
-            <span className="bg-gradient-to-r from-primary via-violet-400 to-indigo-400 bg-clip-text text-transparent">
-              controlled by you.
-            </span>
-          </h1>
-          
-          <p className="text-sm sm:text-lg text-muted-foreground max-w-2xl mx-auto leading-relaxed">
-            Vigilant is a safe, secure, and private messaging application designed specifically for business teams. Keep your team's chats, documents, and corporate files strictly inside your company.
-          </p>
-
-          <div className="pt-6 flex flex-col sm:flex-row items-center justify-center gap-4">
-            <Link
-              href="/login"
-              className="w-full sm:w-auto px-7 py-3 rounded-xl bg-primary text-primary-foreground text-sm font-semibold hover:bg-primary/90 transition-all flex items-center justify-center gap-2 shadow-lg shadow-primary/15"
-            >
-              Access Demo Workspace
-              <ArrowRight className="size-4.5" />
-            </Link>
-            <Link
-              href="/register"
-              className="w-full sm:w-auto px-7 py-3 rounded-xl bg-muted/40 border border-border/80 text-foreground text-sm font-semibold hover:bg-muted/60 transition-all"
-            >
-              Register Device
-            </Link>
-          </div>
-        </div>
-
-        {/* Benefits Grid */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6 pt-20 relative z-10">
-          {/* Card 1: Privacy */}
-          <div className="rounded-xl border border-border bg-card/30 p-6 glass-card space-y-3.5">
-            <div className="size-10 rounded-lg bg-primary/10 text-primary border border-primary/20 flex items-center justify-center">
-              <Lock className="size-5.5" />
-            </div>
-            <h3 className="font-heading font-bold text-base text-foreground">Total Privacy</h3>
-            <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              Every message and document is private. Only you and your approved team members can read them.
+      <main>
+        {/* Hero */}
+        <section className="mx-auto grid max-w-[82rem] items-end gap-10 px-5 pt-8 sm:px-8 lg:grid-cols-[minmax(0,6fr)_minmax(0,7fr)] lg:pt-14">
+          <div className="rise pb-6 lg:pb-20">
+            <h1 className="display text-[clamp(2.75rem,10vw,5.6rem)] lg:text-[clamp(2.75rem,5.4vw,4.9rem)]">
+              Keep your<br />conversations<br />yours.
+            </h1>
+            <p className="mt-7 max-w-md text-lg leading-relaxed text-muted-foreground">
+              Messages, rooms and files for working teams, on the open Matrix protocol, stored on a server your organisation chooses.
             </p>
+            <div className="mt-8 flex flex-wrap gap-3">
+              <Link href="/register" className="pill pill-ink">
+                Create account <ArrowUpRight className="size-4" />
+              </Link>
+              <Link href="/login" className="pill pill-line">Sign in</Link>
+            </div>
           </div>
 
-          {/* Card 2: Ownership */}
-          <div className="rounded-xl border border-border bg-card/30 p-6 glass-card space-y-3.5">
-            <div className="size-10 rounded-lg bg-primary/10 text-primary border border-primary/20 flex items-center justify-center">
-              <Shield className="size-5.5" />
+          <div className="rise relative min-w-0 lg:-mr-8" style={{ animationDelay: "120ms" }}>
+            <div className="overflow-hidden rounded-t-2xl border border-b-0 bg-raised shadow-[0_-12px_60px_-30px_rgb(17_18_16/0.35)] sm:rounded-t-3xl">
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/product/conversation.png"
+                width={2560}
+                height={1600}
+                alt="The Vigilant workspace: a list of people and rooms beside a conversation with a shared PDF."
+                className="hidden w-full sm:block"
+              />
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/product/mobile.png"
+                width={780}
+                height={1520}
+                alt="A Vigilant conversation on a phone."
+                className="mx-auto w-full max-w-sm sm:hidden"
+              />
             </div>
-            <h3 className="font-heading font-bold text-base text-foreground">Company Ownership</h3>
-            <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              Your messages stay on your own company servers. You retain complete control over your communication history.
-            </p>
           </div>
+        </section>
 
-          {/* Card 3: Simplicity */}
-          <div className="rounded-xl border border-border bg-card/30 p-6 glass-card space-y-3.5">
-            <div className="size-10 rounded-lg bg-primary/10 text-primary border border-primary/20 flex items-center justify-center">
-              <CheckCircle2 className="size-5.5" />
+        {/* Ink band + manifesto */}
+        <div className="bg-[#0b0c0b] text-[#f1f0ea]">
+          <div className="border-b border-white/15">
+            <div className="mx-auto flex max-w-[82rem] items-center justify-between gap-4 px-5 py-8 text-sm font-medium sm:px-8">
+              <span>Open protocol</span>
+              <a href="#product" className="flex size-11 items-center justify-center rounded-full bg-[#f1f0ea] text-[#0b0c0b]" aria-label="Scroll to the product">
+                <ArrowDown className="size-4" />
+              </a>
+              <span>Your homeserver</span>
             </div>
-            <h3 className="font-heading font-bold text-base text-foreground">Simple Setup</h3>
-            <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              Create chat channels, share files, send pictures, and message your teammates instantly in a clean corporate workspace.
-            </p>
+          </div>
+          <div className="mx-auto max-w-4xl px-5 py-28 text-center sm:px-8 sm:py-40">
+            <Manifesto text="A work conversation is part of your organisation's record. It should live on a server you can name, under rules you set, in an open format you can take with you." />
           </div>
         </div>
 
-      </section>
+        {/* Product */}
+        <section id="product" className="mx-auto max-w-[82rem] scroll-mt-6 px-5 py-24 sm:px-8 sm:py-32">
+          <Reveal>
+            <h2 className="max-w-2xl text-[clamp(2rem,4.5vw,3.5rem)] font-semibold leading-[1.02]">
+              Everything a working day needs, and little that it doesn&apos;t.
+            </h2>
+          </Reveal>
+          <div className="mt-14 grid gap-4 md:grid-cols-3">
+            {CAPABILITIES.map((item, index) => (
+              <Reveal key={item.title} delay={index * 90}>
+                <article className="flex h-full flex-col rounded-2xl bg-raised p-7">
+                  <item.icon className="size-6" aria-hidden="true" />
+                  <h3 className="mt-14 text-2xl font-semibold">{item.title}</h3>
+                  <p className="mt-3 leading-relaxed text-muted-foreground">{item.body}</p>
+                </article>
+              </Reveal>
+            ))}
+          </div>
+        </section>
 
-      {/* Footer */}
-      <footer className="px-6 py-8 border-t border-border/40 text-center text-xs text-muted-foreground select-none mt-auto">
-        <p>© 2026 Vigilant. The Secure Messaging App for Corporate Teams. All rights reserved.</p>
-      </footer>
+        {/* Privacy */}
+        <section id="privacy" className="mx-auto max-w-[82rem] scroll-mt-6 px-5 sm:px-8">
+          <Reveal>
+            <div className="rounded-3xl border border-input p-6 sm:p-12">
+              <div className="grid gap-6 lg:grid-cols-2">
+                <h2 className="text-[clamp(2rem,4.5vw,3.5rem)] font-semibold leading-[1.02]">Where privacy stands, plainly.</h2>
+                <p className="self-end text-lg leading-relaxed text-muted-foreground">
+                  A security product that overstates itself puts people at risk. This is what Vigilant does today and what it does not do yet.
+                </p>
+              </div>
+              <div className="mt-12 grid gap-4 lg:grid-cols-2">
+                <div className="rounded-2xl bg-raised p-7">
+                  <h3 className="text-lg font-semibold">In place today</h3>
+                  <ul className="mt-5 space-y-4">
+                    {TODAY.map((line) => (
+                      <li key={line} className="flex gap-3 leading-relaxed">
+                        <Check className="mt-1 size-4 shrink-0 text-ok" aria-hidden="true" />
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+                <div className="rounded-2xl bg-[#111210] p-7 text-[#f1f0ea]">
+                  <h3 className="text-lg font-semibold">Not yet</h3>
+                  <ul className="mt-5 space-y-4">
+                    {NOT_YET.map((line) => (
+                      <li key={line} className="flex gap-3 leading-relaxed">
+                        <Minus className="mt-1 size-4 shrink-0 opacity-60" aria-hidden="true" />
+                        {line}
+                      </li>
+                    ))}
+                  </ul>
+                  <Link href="/security" className="mt-8 inline-flex items-center gap-1.5 text-sm font-semibold underline underline-offset-4">
+                    How your data is handled <ArrowUpRight className="size-4" />
+                  </Link>
+                </div>
+              </div>
+            </div>
+          </Reveal>
+        </section>
+
+        {/* Matrix */}
+        <section id="matrix" className="mx-auto max-w-[82rem] scroll-mt-6 px-5 py-24 sm:px-8 sm:py-32">
+          <Reveal>
+            <div className="max-w-2xl">
+              <h2 className="text-[clamp(2rem,4.5vw,3.5rem)] font-semibold leading-[1.02]">No single company in the middle.</h2>
+              <p className="mt-5 text-lg leading-relaxed text-muted-foreground">
+                Matrix is an open standard for communication. Anyone can run a server, and servers that allow federation can talk to each other, the way email does.
+              </p>
+            </div>
+            <ol className="mt-14 grid gap-px overflow-hidden rounded-2xl border bg-border lg:grid-cols-3">
+              {[
+                ["Your browser", "Vigilant runs the Matrix Rust SDK, compiled to WebAssembly. It signs in, syncs and sends."],
+                ["Your homeserver", "Holds accounts, room membership and message history. Your administrators set the rules."],
+                ["Other servers", "If federation is enabled, people on other Matrix servers can join your rooms. If it isn't, nothing leaves."],
+              ].map(([title, body], index) => (
+                <li key={title} className="bg-surface p-7">
+                  <span className="font-heading text-sm font-semibold text-signal">{index + 1}</span>
+                  <h3 className="mt-8 text-2xl font-semibold">{title}</h3>
+                  <p className="mt-3 leading-relaxed text-muted-foreground">{body}</p>
+                </li>
+              ))}
+            </ol>
+          </Reveal>
+        </section>
+
+        {/* Audiences */}
+        <section className="mx-auto max-w-[82rem] px-5 pb-24 sm:px-8 sm:pb-32">
+          <Reveal>
+            <dl className="border-t border-input">
+              {AUDIENCES.map(([name, body]) => (
+                <div key={name} className="grid gap-2 border-b border-input py-8 md:grid-cols-2">
+                  <dt className="font-heading text-2xl font-semibold tracking-tight">{name}</dt>
+                  <dd className="max-w-md text-lg leading-relaxed text-muted-foreground">{body}</dd>
+                </div>
+              ))}
+            </dl>
+          </Reveal>
+        </section>
+
+        {/* CTA */}
+        <section className="bg-[#0b0c0b] px-5 py-24 text-center text-[#f1f0ea] sm:py-32">
+          <h2 className="display text-[clamp(2.75rem,8vw,6.5rem)]">Open the door<br />to your own room.</h2>
+          <p className="mx-auto mt-6 max-w-md text-lg opacity-75">Sign in with your Matrix account, or create one if your server allows registration.</p>
+          <div className="mt-9 flex flex-wrap justify-center gap-3">
+            <Link href="/register" className="pill bg-[#f1f0ea] text-[#0b0c0b]">Create account</Link>
+            <Link href="/login" className="pill border border-white/30">Sign in</Link>
+          </div>
+        </section>
+      </main>
+
+      <SiteFooter />
     </div>
   );
 }

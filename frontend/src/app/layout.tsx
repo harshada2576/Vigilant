@@ -1,37 +1,45 @@
-import type { Metadata } from "next";
-import { Inter, Outfit } from "next/font/google";
+import type { Metadata, Viewport } from "next";
+import localFont from "next/font/local";
 import "./globals.css";
 
-const inter = Inter({
-  variable: "--font-inter",
-  subsets: ["latin"],
+// Fonts are self-hosted (OFL, see ./fonts) so neither the build nor a visitor
+// contacts a third-party font service.
+const sans = localFont({
+  src: "./fonts/inter-tight.woff2",
+  variable: "--font-inter-tight",
+  weight: "100 900",
+  display: "swap",
 });
 
-const outfit = Outfit({
-  variable: "--font-outfit",
-  subsets: ["latin"],
+const display = localFont({
+  src: "./fonts/archivo.woff2",
+  variable: "--font-archivo",
+  weight: "100 900",
+  display: "swap",
+  declarations: [{ prop: "font-stretch", value: "62% 125%" }],
 });
 
 export const metadata: Metadata = {
-  title: "Vigilant | Sovereign E2E Encrypted Messaging",
-  description: "Secure, decentralized, and compliance-ready communication platform built on Matrix. Complete self-hosted data control for enterprise teams.",
-  keywords: ["matrix", "encrypted", "chat", "workspace", "self-hosted", "sovereign", "security"],
+  title: { default: "Vigilant — Private communication for working teams", template: "%s · Vigilant" },
+  description: "Direct messages and rooms on the open Matrix protocol, connected to a homeserver your organisation chooses.",
 };
 
-export default function RootLayout({
-  children,
-}: Readonly<{
-  children: React.ReactNode;
-}>) {
+export const viewport: Viewport = {
+  width: "device-width",
+  initialScale: 1,
+  viewportFit: "cover",
+  // Lets the on-screen keyboard shrink the layout so the composer stays visible.
+  interactiveWidget: "resizes-content",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#ecebe6" },
+    { media: "(prefers-color-scheme: dark)", color: "#101110" },
+  ],
+};
+
+export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
-    <html
-      lang="en"
-      className={`${inter.variable} ${outfit.variable} h-full antialiased dark`}
-      style={{ colorScheme: "dark" }}
-    >
-      <body className="min-h-full flex flex-col bg-background text-foreground font-sans">
-        {children}
-      </body>
+    <html lang="en" className={`${sans.variable} ${display.variable}`}>
+      <body>{children}</body>
     </html>
   );
 }

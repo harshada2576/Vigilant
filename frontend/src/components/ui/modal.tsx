@@ -1,5 +1,6 @@
+"use client";
+
 import * as React from "react";
-import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { cn } from "@/lib/utils";
 
@@ -12,63 +13,47 @@ interface ModalProps {
   className?: string;
 }
 
+/** Native <dialog>: focus trapping, Escape and focus restore come from the browser. */
 export function Modal({ isOpen, onClose, title, children, footer, className }: ModalProps) {
-  const [mounted, setMounted] = React.useState(false);
+  const ref = React.useRef<HTMLDialogElement>(null);
+  const titleId = React.useId();
 
   React.useEffect(() => {
-    setMounted(true);
-    if (isOpen) {
-      document.body.style.overflow = "hidden";
-    } else {
-      document.body.style.overflow = "unset";
-    }
-    return () => {
-      document.body.style.overflow = "unset";
-    };
+    const dialog = ref.current;
+    if (!isOpen || !dialog) return;
+    if (!dialog.open) dialog.showModal();
+    return () => dialog.close();
   }, [isOpen]);
 
-  if (!mounted || !isOpen) return null;
+  if (!isOpen) return null;
 
-  return createPortal(
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-      {/* Backdrop */}
-      <div
-        className="absolute inset-0 bg-background/80 backdrop-blur-md transition-opacity duration-300 ease-out"
-        onClick={onClose}
-      />
-      
-      {/* Container */}
-      <div
-        className={cn(
-          "relative w-full max-w-md overflow-hidden rounded-xl border border-border shadow-2xl glass-card transition-all duration-300 ease-out animate-in fade-in-0 zoom-in-95 flex flex-col max-h-[85vh]",
-          className
-        )}
-      >
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-border px-5 py-4 bg-muted/10">
-          <h2 className="text-lg font-semibold tracking-tight text-foreground font-heading">{title}</h2>
-          <button
-            onClick={onClose}
-            className="rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
-          >
-            <X className="size-4" />
+  return (
+    <dialog
+      ref={ref}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className={cn(
+        "sheet w-[min(28rem,calc(100vw-1.5rem))] max-h-[min(40rem,calc(100dvh-1.5rem))] overflow-hidden rounded-3xl border p-0",
+        className,
+      )}
+    >
+      <div className="flex max-h-[min(40rem,calc(100dvh-1.5rem))] flex-col">
+        <div className="flex items-center justify-between gap-3 px-6 pb-2 pt-5">
+          <h2 id={titleId} className="text-xl font-semibold">{title}</h2>
+          <button type="button" onClick={onClose} className="icon-btn -mr-2" aria-label="Close">
+            <X className="size-4.5" />
           </button>
         </div>
-
-        {/* Content */}
-        <div className="flex-1 overflow-y-auto px-5 py-4 custom-scrollbar text-sm text-muted-foreground">
-          {children}
-        </div>
-
-        {/* Footer */}
-        {footer && (
-          <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3.5 bg-muted/30">
-            {footer}
-          </div>
-        )}
+        <div className="scroller flex-1 overflow-y-auto px-6 py-3 text-sm">{children}</div>
+        {footer && <div className="flex justify-end gap-2 border-t px-6 py-4">{footer}</div>}
       </div>
-    </div>,
-    document.body
+    </dialog>
   );
 }
 export default Modal;

@@ -1,742 +1,1281 @@
+/**
+ * matrixService.ts
+ *
+ * Frontend integration layer for @seucra/matrix-sdk-bridge (WebAssembly).
+ * Uses only APIs present in the installed @seucra/matrix-sdk-bridge declarations.
+ *
+ * Matrix/Synapse is authoritative. Most calls use the WASM bridge; directory
+ * search and presence are explicit temporary HTTP exceptions because 0.1.6
+ * has no corresponding exports. sessionStorage is a tab-scoped cache; the
+ * persistent vault is IndexedDB (see matrixSessionStore.ts) so a full browser
+ * restart restores the same device ID and crypto store. No tokens or private
+ * keys are ever written to localStorage.
+ */
+
 import { useMatrixStore, User, Room, Message } from "../store/matrixStore";
+import type { MatrixBridge } from "@seucra/matrix-sdk-bridge";
+import type { MatrixPresenceSnapshot } from "../types/matrix";
+import {
+  deleteBridgeStores,
+  deleteMatrixSession,
+  loadMatrixSession,
+  loadMostRecentMatrixSession,
+  persistMatrixSession,
+} from "./matrixSessionStore";
+import {
+  displayStatusForPresence,
+  inferSafeFileMime,
+  isMatrixEventId,
+  isMatrixRoomId,
+  isMatrixUserId,
+  mediaBytesMatchMime,
+  normalizeDirectoryResponse,
+  normalizeMessageEvent,
+  normalizePresenceResponse,
+  parseDirectMessages,
+  parseHistoryResponse,
+  parseInvitedRooms,
+  parseJoinedRooms,
+  parseSyncStatus,
+  safeMediaMime,
+  stableMessageId,
+} from "./matrixPayload.mjs";
 
-let bridgeInstance: any = null;
+const SESSION_STORAGE_KEY = "matrix_session";
+const STORE_NAME_STORAGE_KEY = "matrix_store_name";
+const SESSION_KEY_STORAGE_KEY = "matrix_session_key";
 
-// Pre-seeded mock data for interactive local mode
-const MOCK_USERS: User[] = [
-  { id: "user_harshada", name: "Harshada", email: "harshada@vigilant.co", status: "online" },
-  { id: "user_rushikesh", name: "Rushikesh", email: "rushikesh@vigilant.co", status: "online" },
-  { id: "user_alice", name: "Alice Smith (CISO)", email: "alice@vigilant.co", status: "busy" },
-  { id: "user_bob", name: "Bob Jones (DevOps)", email: "bob@vigilant.co", status: "offline" },
-];
+function sanitizeStoreSegment(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9_-]/g, "_").replace(/_+/g, "_").slice(0, 32);
+}
 
-const MOCK_ROOMS: Room[] = [
-  {
-    id: "room_general",
-    name: "general",
-    topic: "Company-wide discussions and watercooler talk",
-    type: "channel",
-    unreadCount: 0,
-    members: ["user_harshada", "user_rushikesh", "user_alice", "user_bob"],
-    isEncrypted: false,
-    createdAt: Date.now() - 86400000 * 5,
-  },
-  {
-    id: "room_announcements",
-    name: "announcements",
-    topic: "Important announcements and policy updates",
-    type: "channel",
-    unreadCount: 0,
-    members: ["user_harshada", "user_rushikesh", "user_alice", "user_bob"],
-    isEncrypted: false,
-    createdAt: Date.now() - 86400000 * 10,
-  },
-  {
-    id: "room_security",
-    name: "security-compliance 🔒",
-    topic: "E2E Encrypted channel for secure audits, keys and keys escrow discussion",
-    type: "channel",
-    unreadCount: 0,
-    members: ["user_harshada", "user_rushikesh", "user_alice"],
-    isEncrypted: true,
-    createdAt: Date.now() - 86400000 * 3,
-  },
-];
-
-const MOCK_MESSAGES: Record<string, Message[]> = {
-  room_general: [
-    {
-      id: "msg_g0",
-      roomId: "room_general",
-      senderId: "user_alice",
-      senderName: "Alice Smith (CISO)",
-      content: "Workspace initialization completed and compliance policy deployed.",
-      timestamp: Date.now() - 86400000 * 2,
-      type: "text",
-      isEncrypted: false,
-    },
-    {
-      id: "msg_g1",
-      roomId: "room_general",
-      senderId: "user_bob",
-      senderName: "Bob Jones (DevOps)",
-      content: "Welcome to Vigilant Workspace! Infrastructure is ready for live messaging.",
-      timestamp: Date.now() - 86400000 * 1,
-      type: "text",
-      isEncrypted: false,
-    },
-    {
-      id: "msg_g2",
-      roomId: "room_general",
-      senderId: "user_harshada",
-      senderName: "Harshada",
-      content: "Feel free to explore the channels, create new rooms, and test DMs!",
-      timestamp: Date.now() - 3600000 * 2,
-      type: "text",
-      isEncrypted: false,
-    },
-  ],
-  room_security: [
-    {
-      id: "msg_s0",
-      roomId: "room_security",
-      senderId: "user_bob",
-      senderName: "Bob Jones (DevOps)",
-      content: "Megolm cryptographic ratchets generated for room key escrow.",
-      timestamp: Date.now() - 86400000 * 3,
-      type: "text",
-      isEncrypted: true,
-    },
-    {
-      id: "msg_s1",
-      roomId: "room_security",
-      senderId: "user_alice",
-      senderName: "Alice Smith (CISO)",
-      content: "All communication inside this channel is End-to-End Encrypted via Megolm.",
-      timestamp: Date.now() - 86400000 * 1,
-      type: "text",
-      isEncrypted: true,
-    },
-  ],
-};
-
-// Dynamic wrapper to safely import WASM on the client side only
-async function getBridgeInstance() {
-  if (typeof window === "undefined") return null;
-  if (bridgeInstance) return bridgeInstance;
-
-  try {
-    const wasm = await import("@seucra/matrix-sdk-bridge");
+function buildStoreName(homeserverUrl: string, username: string): string {
+  const host = (() => {
     try {
-      await wasm.default();
-    } catch (e) {
-      console.warn("Package-relative WASM load failed, falling back to public folder:", e);
-      await wasm.default("/matrix_sdk_bridge_bg.wasm");
+      return new URL(homeserverUrl).host;
+    } catch {
+      return "matrix";
     }
-    
-    const homeserverUrl = process.env.NEXT_PUBLIC_HOMESERVER_URL || "http://localhost:8008";
-    console.log("Initializing Matrix WASM bridge targeting:", homeserverUrl);
-    
-    bridgeInstance = await wasm.MatrixBridge.init(homeserverUrl);
-    return bridgeInstance;
-  } catch (error) {
-    console.warn("Matrix WASM SDK Bridge not reachable directly:", error);
-    return null;
+  })();
+  return `vigilant_${sanitizeStoreSegment(host)}_${sanitizeStoreSegment(username)}_${Date.now().toString(36)}`;
+}
+
+let bridgeInstance: MatrixBridge | null = null;
+let bridgeStoreName: string | null = null;
+let bridgeInitialization: Promise<MatrixBridge> | null = null;
+let bridgeInitializationGeneration = 0;
+const bridgesWithCallbacks = new WeakSet<MatrixBridge>();
+
+function bridgeInitializationPhase(error: unknown): "wasm" | "homeserver" {
+  const message = error instanceof Error ? error.message : String(error);
+  return /WASM|bridge package/i.test(message) ? "wasm" : "homeserver";
+}
+
+function configuredHomeserverUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_HOMESERVER_URL?.trim();
+  if (!configured) {
+    throw new Error("Set NEXT_PUBLIC_HOMESERVER_URL to your Matrix homeserver before signing in.");
+  }
+  try {
+    const url = new URL(configured);
+    if (url.protocol !== "https:" && url.protocol !== "http:") throw new Error();
+    return url.toString().replace(/\/$/, "");
+  } catch {
+    throw new Error("NEXT_PUBLIC_HOMESERVER_URL must be a valid HTTP or HTTPS URL.");
   }
 }
 
+/** The bridge accepts a homeserver-local username, not an email or full MXID. */
+function matrixUsernameFromInput(input: string): string {
+  const value = input.trim();
+  if (isMatrixUserId(value)) return value.slice(1, value.indexOf(":"));
+  if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) return value.slice(0, value.indexOf("@"));
+  if (/^[a-z0-9._=/-]+$/i.test(value)) return value;
+  throw new Error("Enter a Matrix username, account email-style username, or full Matrix user ID.");
+}
+
+/**
+ * Lazy-loads and initialises the WASM bridge singleton.
+ *
+ * - Throws on SSR (window === undefined).
+ * - Throws on any WASM / homeserver init failure.
+ *
+ * Callers must handle errors and surface them to the UI.
+ * No local fallback is permitted.
+ */
+async function getBridgeInstance(storeName?: string | null): Promise<MatrixBridge> {
+  if (typeof window === "undefined") {
+    throw new Error("Matrix WASM bridge can only run in the browser.");
+  }
+  const requestedStore = storeName ?? null;
+  if (bridgeInstance && bridgeStoreName === requestedStore) return bridgeInstance;
+  if (bridgeInstance && bridgeStoreName !== requestedStore) {
+    try { bridgeInstance.stop_sync(); } catch {}
+    bridgeInstance = null;
+    bridgeStoreName = null;
+    bridgeInitialization = null;
+  }
+  if (!bridgeInitialization) {
+    const generation = bridgeInitializationGeneration;
+    const initialization = (async () => {
+      const homeserverUrl = configuredHomeserverUrl();
+      let wasm: typeof import("@seucra/matrix-sdk-bridge");
+      try {
+        wasm = await import("@seucra/matrix-sdk-bridge");
+      } catch (error) {
+        throw new Error(`WASM bridge package could not be loaded: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        await wasm.default({ module_or_path: "/matrix_sdk_bridge_bg.wasm" });
+      } catch (error) {
+        throw new Error(`WASM initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      let bridge: MatrixBridge;
+      try {
+        bridge = requestedStore && typeof wasm.MatrixBridge.init_with_store === "function"
+          ? await wasm.MatrixBridge.init_with_store(homeserverUrl, requestedStore)
+          : await wasm.MatrixBridge.init(homeserverUrl);
+      } catch (error) {
+        throw new Error(`Matrix homeserver initialization failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (bridgeInitializationGeneration !== generation) {
+        bridge.stop_sync();
+        throw new Error("Matrix bridge initialization was cancelled by logout.");
+      }
+      bridgeInstance = bridge;
+      bridgeStoreName = requestedStore;
+      return bridge;
+    })().catch((error) => {
+      if (bridgeInitializationGeneration === generation) bridgeInitialization = null;
+      throw error;
+    });
+    bridgeInitialization = initialization;
+  }
+  return bridgeInitialization;
+}
+
+// ---------------------------------------------------------------------------
+
 class MatrixService {
   private isInitialised = false;
+  private authGeneration = 0;
+  private roomRefreshTimers: ReturnType<typeof setTimeout>[] = [];
+  private roomRefreshInterval: ReturnType<typeof setInterval> | null = null;
 
+  private clearRoomRefreshTimers(): void {
+    for (const timer of this.roomRefreshTimers) clearTimeout(timer);
+    this.roomRefreshTimers = [];
+    if (this.roomRefreshInterval) {
+      clearInterval(this.roomRefreshInterval);
+      this.roomRefreshInterval = null;
+    }
+  }
+
+  private scheduleRoomRefresh(bridge: MatrixBridge, generation: number): void {
+    this.clearRoomRefreshTimers();
+    const isCurrent = () => bridgeInstance === bridge && generation === this.authGeneration;
+    const refresh = () => {
+      if (!isCurrent()) return;
+      void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), isCurrent, true).catch(() => {});
+      void this.fetchInvitedRooms(true).catch(() => {});
+    };
+    for (const delayMs of [600, 1800, 4000, 8000]) {
+      this.roomRefreshTimers.push(setTimeout(refresh, delayMs));
+    }
+    this.roomRefreshInterval = setInterval(refresh, 10000);
+  }
+
+  private ensureCurrentOperation(generation: number): void {
+    if (generation !== this.authGeneration) throw new Error("This Matrix session operation was cancelled.");
+  }
+
+  private requireAuthenticatedBridge(): MatrixBridge {
+    if (!useMatrixStore.getState().currentUser || !bridgeInstance) {
+      throw new Error("An authenticated Matrix session is required for this operation.");
+    }
+    return bridgeInstance;
+  }
+
+  private writeSessionCache(session: string, storeName: string | null, key: string | null): void {
+    sessionStorage.setItem(SESSION_STORAGE_KEY, session);
+    if (storeName) sessionStorage.setItem(STORE_NAME_STORAGE_KEY, storeName);
+    else sessionStorage.removeItem(STORE_NAME_STORAGE_KEY);
+    if (key) sessionStorage.setItem(SESSION_KEY_STORAGE_KEY, key);
+    else sessionStorage.removeItem(SESSION_KEY_STORAGE_KEY);
+  }
+
+  private clearSessionCache(): void {
+    sessionStorage.removeItem(SESSION_STORAGE_KEY);
+    sessionStorage.removeItem(STORE_NAME_STORAGE_KEY);
+    sessionStorage.removeItem(SESSION_KEY_STORAGE_KEY);
+  }
+
+  private async persistSession(
+    session: string,
+    bridge: MatrixBridge,
+    userId: string,
+    storeName?: string | null,
+  ): Promise<void> {
+    // Tab-scoped cache: keeps the existing fast reload path and supplies the
+    // access token to the temporary directory/presence HTTP exceptions.
+    try {
+      this.writeSessionCache(session, storeName ?? null, userId);
+    } catch {
+      bridge.stop_sync();
+      try {
+        await bridge.logout();
+      } catch {
+        throw new Error("Matrix signed in, but this browser could not save the session or complete remote logout. Clear this tab's session and sign in again.");
+      }
+      throw new Error("Matrix signed in, but this browser could not save the session. Enable session storage and sign in again.");
+    }
+
+    // Persistent vault: survives a full browser restart with the exact device
+    // ID and crypto store. No tokens are written to localStorage.
+    try {
+      await persistMatrixSession({
+        key: userId,
+        session,
+        storeName: storeName ?? "",
+        userId,
+        updatedAt: Date.now(),
+      });
+    } catch {
+      try { this.clearSessionCache(); } catch {}
+      bridge.stop_sync();
+      try { await bridge.logout(); } catch {}
+      throw new Error("Matrix signed in, but this browser could not save the session for browser restart. Enable IndexedDB and sign in again.");
+    }
+  }
+
+  /**
+   * Called once on dashboard mount.
+   * Restores a legitimate Matrix session from the tab cache if present, otherwise
+   * from the persistent IndexedDB vault written at sign-in. The vault preserves the
+   * exact device ID and crypto store across a full browser restart.
+   * If restoration fails, retains the session so a transient network failure can be retried.
+   * No local fallback — all state must originate from Synapse.
+   */
   async init() {
     if (typeof window === "undefined" || this.isInitialised) return;
     this.isInitialised = true;
+    const generation = this.authGeneration;
 
     const store = useMatrixStore.getState();
+    store.setConnectionMode("connecting");
+    store.setSyncStatus("initializing");
+    store.setConnectionError(null);
     store.setConnecting(true);
 
     try {
-      const savedUserJson = localStorage.getItem("vigilant_user");
+      // Tab-scoped cache first — each tab keeps its own authenticated user.
+      let savedSession = sessionStorage.getItem(SESSION_STORAGE_KEY);
+      let savedStoreName = sessionStorage.getItem(STORE_NAME_STORAGE_KEY);
 
-      if (savedUserJson) {
-        const currentUser = JSON.parse(savedUserJson);
-        store.setCurrentUser(currentUser);
-        this.loadMockData(store);
-
-        const bridge = await getBridgeInstance();
-        const savedSession = localStorage.getItem("matrix_session");
-
-        if (bridge && savedSession) {
-          try {
-            console.log("Restoring active Matrix session...");
-            await bridge.restore_session(savedSession);
-            this.setupCallbacks(bridge);
-            bridge.start_sync();
-            await this.syncRooms(bridge);
-          } catch (e) {
-            console.warn("Remote session restore skipped, using local state:", e);
-          }
+      // A full browser restart clears sessionStorage. Recover the exact session
+      // and store name from the persistent vault and rehydrate the tab cache.
+      if (!savedSession) {
+        const savedKey = sessionStorage.getItem(SESSION_KEY_STORAGE_KEY);
+        const persisted = savedKey
+          ? await loadMatrixSession(savedKey)
+          : await loadMostRecentMatrixSession();
+        if (persisted) {
+          savedSession = persisted.session;
+          savedStoreName = persisted.storeName || null;
+          this.writeSessionCache(persisted.session, savedStoreName, persisted.userId);
         }
-        
-        store.setSynced(true);
+      }
+
+      if (!savedSession) {
+        store.setConnecting(false);
+        store.setConnectionMode("disconnected");
+        store.setSyncStatus("disconnected");
+        return;
+      }
+
+      try {
+        const bridge = await getBridgeInstance(savedStoreName);
+        this.ensureCurrentOperation(generation);
+        await bridge.restore_session(savedSession);
+        this.ensureCurrentOperation(generation);
+        const currentUser = this.resolveCurrentUser(bridge, savedSession);
+        store.setCurrentUser(currentUser);
+        // Register callbacks BEFORE start_sync per API lifecycle doc
+        this.registerCallbacks(bridge);
+        bridge.start_sync();
+        store.setSyncStatus(bridge.is_initial_sync_complete() ? "connected" : "initializing");
+        if (!bridge.is_initial_sync_complete()) void this.wakeRestoredSync();
+        // Rooms are populated from bridge after sync settles
+        await this.fetchRoomsFromBridge(bridge, store, () => generation === this.authGeneration);
+        this.ensureCurrentOperation(generation);
+        this.scheduleRoomRefresh(bridge, generation);
+        store.setConnectionMode("authenticated");
+        store.setConnectionError(null);
+        void this.getUserPresence(currentUser.id)
+          .then((snapshot) => {
+            if (generation === this.authGeneration && useMatrixStore.getState().currentUser?.id === currentUser.id) {
+              useMatrixStore.getState().updateUserPresence(
+                currentUser.id,
+                snapshot.presence,
+                snapshot.status,
+                snapshot.statusMessage
+              );
+            }
+          })
+          .catch(() => {});
+      } catch (e) {
+        if (generation !== this.authGeneration) return;
+        store.setConnectionMode("error");
+        store.setSyncStatus("error");
+        store.setConnectionError({
+          phase: bridgeInitializationPhase(e),
+          message: e instanceof Error ? e.message : String(e),
+          retryable: true,
+        });
+        this.isInitialised = false;
       }
     } catch (error) {
-      console.error("Failed to restore session:", error);
+      if (generation !== this.authGeneration) return;
+      store.setConnectionMode("error");
+      store.setSyncStatus("error");
+      store.setConnectionError({
+        phase: bridgeInitializationPhase(error),
+        message: error instanceof Error ? error.message : String(error),
+        retryable: true,
+      });
+      this.isInitialised = false;
     } finally {
-      store.setConnecting(false);
+      if (generation === this.authGeneration) store.setConnecting(false);
     }
   }
 
-  private loadMockData(store: any) {
-    const currentUser = store.currentUser;
-    let allUsers = [...MOCK_USERS];
-    
-    if (typeof window !== "undefined") {
+  // ---------------------------------------------------------------------------
+  // WASM bridge callbacks (registered before start_sync per API doc)
+  // ---------------------------------------------------------------------------
+
+  private registerCallbacks(bridge: MatrixBridge) {
+    if (bridgesWithCallbacks.has(bridge)) return;
+    bridgesWithCallbacks.add(bridge);
+    bridge.on_message((jsonMsg: string | unknown) => {
       try {
-        const savedRegistered = JSON.parse(localStorage.getItem("vigilant_registered_users") || "[]");
-        savedRegistered.forEach((u: User) => {
-          if (!allUsers.some(existing => existing.email.toLowerCase() === u.email.toLowerCase() || existing.id === u.id)) {
-            allUsers.push(u);
-          }
-        });
-      } catch (e) {}
-    }
-    store.setUsers(allUsers);
-    
-    // Load shared rooms across users
-    let sharedRooms: Room[] = [...MOCK_ROOMS];
-    if (typeof window !== "undefined") {
-      try {
-        const savedRooms = JSON.parse(localStorage.getItem("vigilant_shared_rooms") || "[]");
-        savedRooms.forEach((sr: Room) => {
-          if (!sharedRooms.some((r) => r.id === sr.id)) {
-            sharedRooms.push(sr);
-          }
-        });
-      } catch (e) {}
-    }
+        if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
+        const parsed = typeof jsonMsg === "string" ? JSON.parse(jsonMsg) : jsonMsg;
+        const msg = normalizeMessageEvent(parsed);
+        if (!msg) return;
 
-    // Filter rooms visible to current logged in user
-    if (currentUser) {
-      const currentUserNameClean = currentUser.name.toLowerCase();
-      const currentUserIdClean = currentUser.id.toLowerCase();
-      const currentUserEmailClean = currentUser.email.toLowerCase();
+        // Always read LIVE store state
+        const liveStore = useMatrixStore.getState();
+        const existing: Message[] = liveStore.messages[msg.roomId] || [];
+        const messageId = stableMessageId(msg);
+        if (existing.some((message) => message.id === messageId)) return;
 
-      const userVisibleRooms = sharedRooms.filter((room) => {
-        if (room.type === "channel") return true;
-        
-        // DM room visibility check
-        const isMember = room.members.some((m) => {
-          const mClean = m.toLowerCase();
-          return mClean === currentUserIdClean || mClean === currentUserNameClean || mClean.includes(currentUserNameClean);
-        });
-
-        const isNameMatch = room.name.toLowerCase() === currentUserNameClean || room.name.toLowerCase() === currentUserEmailClean;
-
-        return isMember || isNameMatch;
-      });
-
-      store.setRooms(userVisibleRooms);
-
-      // Load messages for each room
-      userVisibleRooms.forEach((r) => {
-        const savedMsgs = localStorage.getItem(`vigilant_shared_messages_${r.id}`);
-        if (savedMsgs) {
-          try {
-            store.setMessages(r.id, JSON.parse(savedMsgs));
-          } catch (e) {}
-        } else if (MOCK_MESSAGES[r.id]) {
-          store.setMessages(r.id, MOCK_MESSAGES[r.id]);
-        }
-      });
-    } else {
-      store.setRooms(sharedRooms);
-    }
-  }
-
-  syncRoomMessages(roomId: string) {
-    const store = useMatrixStore.getState();
-    if (typeof window === "undefined") return;
-
-    const savedMsgs = localStorage.getItem(`vigilant_shared_messages_${roomId}`);
-    if (savedMsgs) {
-      try {
-        const parsed: Message[] = JSON.parse(savedMsgs);
-        const current = store.messages[roomId] || [];
-        if (parsed.length !== current.length) {
-          store.setMessages(roomId, parsed);
-        }
-      } catch (e) {}
-    }
-  }
-
-  private setupCallbacks(bridge: any) {
-    const store = useMatrixStore.getState();
-
-    bridge.on_message((jsonMsg: string) => {
-      try {
-        const msg = JSON.parse(jsonMsg);
-        
-        const existingMessages = store.messages[msg.room_id] || [];
-        const isDuplicate = existingMessages.some(
-          (m) => m.timestamp === msg.timestamp && m.content === msg.body
+        const senderUsername = msg.senderId.slice(1, msg.senderId.indexOf(":"));
+        const senderUser = liveStore.users.find(
+          (u) => u.id.toLowerCase() === msg.senderId.toLowerCase()
         );
-        if (isDuplicate) return;
+        const senderName = senderUser ? senderUser.name : senderUsername;
+        const isFileMsg = msg.type === "image" || msg.type === "file";
 
-        const senderLocalpart = msg.sender.split(":")[0].substring(1);
-
-        const translatedMessage: Message = {
-          id: `${msg.room_id}_${msg.timestamp}_${Math.random().toString(36).substring(2, 7)}`,
-          roomId: msg.room_id,
-          senderId: msg.sender,
-          senderName: senderLocalpart,
+        const message: Message = {
+          id: messageId,
+          eventId: msg.eventId,
+          roomId: msg.roomId,
+          senderId: msg.senderId,
+          senderName,
           content: msg.body,
           timestamp: msg.timestamp,
-          type: msg.message_type as "text" | "image" | "file",
-          isEncrypted: msg.message_uri !== null || msg.mime_type !== null,
-          fileName: msg.body.includes(".") ? msg.body : undefined,
+          type: msg.type,
+          fileName: isFileMsg ? msg.body : undefined,
+          mediaSource: msg.mediaSource,
+          mimeType: msg.mimeType,
         };
 
-        store.addMessage(msg.room_id, translatedMessage);
+        liveStore.addMessage(msg.roomId, message);
+        if (!liveStore.rooms.some((r) => r.id === msg.roomId)) {
+          const generation = this.authGeneration;
+          void this.fetchRoomsFromBridge(
+            bridge,
+            useMatrixStore.getState(),
+            () => bridgeInstance === bridge && generation === this.authGeneration,
+            true
+          ).catch(() => {});
+        }
       } catch (err) {
-        console.error("Error parsing incoming live message:", err);
+        console.error("[MatrixBridge] Ignored an invalid message event from the bridge:", err);
       }
     });
 
     bridge.on_notification((jsonNotif: string) => {
       try {
+        if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
         const notif = JSON.parse(jsonNotif);
-        if (typeof window !== "undefined" && Notification.permission === "granted") {
-          const senderLocal = notif.sender.split(":")[0].substring(1);
-          new Notification(`Vigilant - Secure Chat`, {
-            body: `${senderLocal}: ${notif.body}`,
+        if (typeof notif?.sender !== "string" || typeof notif?.body !== "string") return;
+        if (typeof Notification === "undefined") return;
+        if (Notification.permission === "granted") {
+          const sender = notif.sender.startsWith("@") ? notif.sender.slice(1).split(":")[0] : "Matrix user";
+          new Notification("Vigilant — New Message", {
+            body: `${sender}: ${notif.body}`,
           });
         }
-      } catch (err) {
-        console.error("Error parsing incoming notification:", err);
+      } catch {
+        console.error("[MatrixBridge] Ignored an invalid notification event from the bridge.");
       }
     });
+
+    if (typeof bridge.on_sync_status === "function") {
+      bridge.on_sync_status((rawStatus: unknown) => {
+        try {
+          if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
+          const parsed = parseSyncStatus(rawStatus);
+          const liveStore = useMatrixStore.getState();
+          liveStore.setSyncStatus(parsed.status);
+          if (parsed.status === "error" && parsed.error) {
+            liveStore.setConnectionError({
+              phase: "sync",
+              message: parsed.error,
+              retryable: true,
+            });
+          } else if (parsed.status === "connected") {
+            liveStore.setConnectionError(null);
+            if (parsed.initialSyncComplete) {
+              const generation = this.authGeneration;
+              const isCurrent = () => bridgeInstance === bridge && generation === this.authGeneration;
+              void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), isCurrent, true).catch(() => {});
+            }
+          }
+        } catch (err) {
+          console.error("[MatrixBridge] Ignored an invalid sync status event from the bridge:", err);
+        }
+      });
+    }
+
+    if (typeof bridge.on_typing === "function") {
+      bridge.on_typing((jsonTyping: string | unknown) => {
+        try {
+          if (bridgeInstance !== bridge || !useMatrixStore.getState().currentUser) return;
+          const data = typeof jsonTyping === "string" ? JSON.parse(jsonTyping) : jsonTyping;
+          if (!data || typeof data !== "object") return;
+          const roomId = (data as { room_id?: string; roomId?: string }).room_id || (data as { roomId?: string }).roomId;
+          const rawUserIds = Array.isArray((data as { user_ids?: unknown[] }).user_ids)
+            ? (data as { user_ids: unknown[] }).user_ids
+            : Array.isArray((data as { userIds?: unknown[] }).userIds)
+              ? (data as { userIds: unknown[] }).userIds
+              : [];
+          const userIds = rawUserIds.filter((id): id is string => isMatrixUserId(id));
+          if (typeof roomId === "string" && isMatrixRoomId(roomId)) {
+            useMatrixStore.getState().setTypingUsers(roomId, userIds);
+          }
+        } catch {
+          console.error("[MatrixBridge] Ignored an invalid typing event from the bridge.");
+        }
+      });
+    }
   }
 
-  async syncRooms(bridge: any) {
-    const store = useMatrixStore.getState();
+  // ---------------------------------------------------------------------------
+  // Sync rooms from Synapse via bridge
+  // ---------------------------------------------------------------------------
+
+  async fetchRoomsFromBridge(
+    bridge: MatrixBridge,
+    store: ReturnType<typeof useMatrixStore.getState>,
+    isCurrent: () => boolean = () => true,
+    quiet = false
+  ) {
     try {
       const rawChannels = await bridge.list_joined_rooms();
-      const joinedChannels = JSON.parse(rawChannels);
-      
-      const channelsList: Room[] = joinedChannels.map((c: any) => ({
-        id: c.room_id,
-        name: c.name,
-        topic: "Sync-active Matrix channel",
-        type: "channel" as const,
-        unreadCount: 0,
-        members: [],
-        isEncrypted: false,
-        createdAt: Date.now(),
-      }));
+      if (!isCurrent()) return;
+      const bridgeChannels = parseJoinedRooms(rawChannels);
 
       const rawDMs = await bridge.list_direct_messages();
-      const joinedDMs = JSON.parse(rawDMs);
-      
-      const dmsList: Room[] = joinedDMs.map((dm: any) => ({
-        id: dm.room_id,
-        name: dm.name,
-        topic: "Direct message",
-        type: "dm" as const,
-        unreadCount: 0,
-        members: dm.targets || [],
-        isEncrypted: true,
-        createdAt: Date.now(),
-      }));
+      if (!isCurrent()) return;
+      const bridgeDMs = parseDirectMessages(rawDMs);
 
-      if (channelsList.length > 0 || dmsList.length > 0) {
-        store.setRooms([...channelsList, ...dmsList]);
-      }
+      const allRooms = [...bridgeDMs, ...bridgeChannels];
+      if (isCurrent()) store.setRooms(allRooms);
+      void this.fetchInvitedRooms(true).catch(() => {});
     } catch (err) {
-      console.error("Failed to sync rooms from WASM bridge:", err);
+      if (!quiet && isCurrent()) {
+        store.setConnectionMode("error");
+        store.setSyncStatus("error");
+        store.setConnectionError({
+          phase: "sync",
+          message: err instanceof Error ? err.message : String(err),
+          retryable: true,
+        });
+      }
+      throw err;
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Authentication
+  // ---------------------------------------------------------------------------
+
+  private async finishAuthentication(
+    bridge: MatrixBridge,
+    session: string,
+    generation: number,
+    storeName?: string | null,
+  ): Promise<User> {
+    const store = useMatrixStore.getState();
+    const user = this.resolveCurrentUser(bridge, session);
+    await this.persistSession(session, bridge, user.id, storeName);
+    this.ensureCurrentOperation(generation);
+    store.setCurrentUser(user);
+    this.registerCallbacks(bridge);
+    try {
+      bridge.start_sync();
+      store.setSyncStatus(bridge.is_initial_sync_complete() ? "connected" : "initializing");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      store.setConnectionMode("error");
+      store.setSyncStatus("error");
+      store.setConnectionError({ phase: "sync", message, retryable: true });
+      throw new Error(`Matrix synchronization could not start: ${message}`);
+    }
+    await this.fetchRoomsFromBridge(bridge, store, () => generation === this.authGeneration);
+    this.ensureCurrentOperation(generation);
+    this.scheduleRoomRefresh(bridge, generation);
+    store.setConnectionMode("authenticated");
+    store.setConnectionError(null);
+    this.isInitialised = true;
+    return user;
   }
 
   async login(email: string, password: string): Promise<User> {
     const store = useMatrixStore.getState();
+    let username: string;
+    try {
+      username = matrixUsernameFromInput(email);
+    } catch (error) {
+      throw error instanceof Error ? error : new Error("Enter a valid Matrix username.");
+    }
+    const generation = ++this.authGeneration;
     store.setConnecting(true);
-
-    const username = email.includes("@") ? email.split("@")[0] : email;
+    store.setConnectionMode("connecting");
+    store.setSyncStatus("initializing");
+    store.setConnectionError(null);
 
     try {
-      const bridge = await getBridgeInstance();
-      if (bridge) {
-        console.log(`Attempting login via WASM bridge for: ${username}`);
-        await bridge.login(username, password);
-
-        const exportedSession = bridge.export_session();
-        if (exportedSession) {
-          localStorage.setItem("matrix_session", exportedSession);
+      const storeName = buildStoreName(configuredHomeserverUrl(), username);
+      const bridge = await getBridgeInstance(storeName);
+      this.ensureCurrentOperation(generation);
+      await bridge.login(username, password);
+      this.ensureCurrentOperation(generation);
+      const session = bridge.export_session();
+      if (!session) throw new Error("Matrix login succeeded without a restorable session.");
+      return await this.finishAuthentication(bridge, session, generation, storeName);
+    } catch (error) {
+      if (generation === this.authGeneration) {
+        store.setConnecting(false);
+        if (useMatrixStore.getState().connectionError === null) {
+          const message = error instanceof Error ? error.message : String(error);
+          const phase = /WASM|bridge package/i.test(message) ? "wasm" : /homeserver|NEXT_PUBLIC/i.test(message) ? "homeserver" : "auth";
+          store.setConnectionMode("error");
+          store.setSyncStatus("error");
+          store.setConnectionError({ phase, message, retryable: true });
         }
-
-        let displayName = username;
-        if (typeof window !== "undefined") {
-          try {
-            const userMap = JSON.parse(localStorage.getItem("vigilant_users_map") || "{}");
-            if (userMap[email]) displayName = userMap[email];
-            else if (userMap[username]) displayName = userMap[username];
-          } catch (e) {}
-        }
-
-        const loggedUser: User = {
-          id: `@${username}:localhost`,
-          name: displayName,
-          email: email.includes("@") ? email : `${username}@vigilant.co`,
-          status: "online",
-        };
-
-        localStorage.setItem("vigilant_user", JSON.stringify(loggedUser));
-        store.setCurrentUser(loggedUser);
-
-        this.setupCallbacks(bridge);
-        bridge.start_sync();
-        await this.syncRooms(bridge);
-        store.setSynced(true);
-
-        return loggedUser;
       }
-    } catch (error: any) {
-      console.warn("WASM bridge login failed, switching to local interactive mode:", error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (/M_LIMIT_EXCEEDED/.test(message)) throw new Error("Too many login attempts. Please wait before trying again.");
+      if (/M_FORBIDDEN|M_UNKNOWN|invalid password|invalid username/i.test(message)) throw new Error("The homeserver rejected these sign-in details.");
+      if (/ECONNREFUSED|Failed to fetch|network|connect/i.test(message)) throw new Error("Cannot reach the homeserver. Check your network connection.");
+      throw error instanceof Error ? error : new Error("Matrix sign-in failed.");
+    } finally {
+      if (generation === this.authGeneration) store.setConnecting(false);
     }
-
-    // Fallback mode when WASM bridge/homeserver is not active locally
-    let displayName = username.charAt(0).toUpperCase() + username.slice(1);
-    if (username.toLowerCase() === "harshada" || email.toLowerCase().includes("harshada")) {
-      displayName = "Harshada";
-    } else if (username.toLowerCase() === "rushikesh" || email.toLowerCase().includes("rushikesh")) {
-      displayName = "Rushikesh";
-    }
-
-    if (typeof window !== "undefined") {
-      try {
-        const userMap = JSON.parse(localStorage.getItem("vigilant_users_map") || "{}");
-        if (userMap[email] && userMap[email] !== "Duplicate Test") displayName = userMap[email];
-        else if (userMap[username] && userMap[username] !== "Duplicate Test") displayName = userMap[username];
-      } catch (e) {}
-    }
-
-    const loggedUser: User = {
-      id: `user_${username}`,
-      name: displayName,
-      email: email.includes("@") ? email : `${username}@vigilant.co`,
-      status: "online",
-    };
-
-    localStorage.setItem("vigilant_user", JSON.stringify(loggedUser));
-    store.setCurrentUser(loggedUser);
-    this.loadMockData(store);
-    store.setSynced(true);
-    store.setConnecting(false);
-
-    return loggedUser;
   }
 
-  async register(name: string, email: string, password: string): Promise<User> {
+  async register(email: string, password: string): Promise<User> {
     const store = useMatrixStore.getState();
-    store.setConnecting(true);
-
-    const cleanEmail = email.trim().toLowerCase();
-
-    // Check unique email constraint
-    if (typeof window !== "undefined") {
-      try {
-        const userMap = JSON.parse(localStorage.getItem("vigilant_users_map") || "{}");
-        if (userMap[cleanEmail]) {
-          store.setConnecting(false);
-          throw new Error("An account with this email address already exists. Please sign in or use a different email.");
-        }
-      } catch (e: any) {
-        if (e.message.includes("already exists")) {
-          throw e;
-        }
-      }
+    let username: string;
+    try {
+      username = matrixUsernameFromInput(email);
+    } catch (error) {
+      throw error instanceof Error ? error : new Error("Enter a valid Matrix username.");
     }
-
-    const username = cleanEmail.includes("@") ? cleanEmail.split("@")[0] : cleanEmail;
-    const finalDisplayName = name.trim() || username;
+    const generation = ++this.authGeneration;
+    store.setConnecting(true);
+    store.setConnectionMode("connecting");
+    store.setSyncStatus("initializing");
+    store.setConnectionError(null);
 
     try {
-      const bridge = await getBridgeInstance();
-      if (bridge) {
-        console.log(`Registering account via WASM bridge for: ${username}`);
-        await bridge.register(username, password);
+      const storeName = buildStoreName(configuredHomeserverUrl(), username);
+      const bridge = await getBridgeInstance(storeName);
+      this.ensureCurrentOperation(generation);
+      await bridge.register(username, password);
+      this.ensureCurrentOperation(generation);
+
+      let session = bridge.export_session();
+      if (!session) {
+        // Registration is not documented to authenticate in the published API.
+        // Use its real login export when registration returned no session.
         await bridge.login(username, password);
-
-        const exportedSession = bridge.export_session();
-        if (exportedSession) {
-          localStorage.setItem("matrix_session", exportedSession);
-        }
-
-        const registeredUser: User = {
-          id: `@${username}:localhost`,
-          name: finalDisplayName,
-          email: cleanEmail,
-          status: "online",
-        };
-
-        if (typeof window !== "undefined") {
-          try {
-            const userMap = JSON.parse(localStorage.getItem("vigilant_users_map") || "{}");
-            userMap[cleanEmail] = finalDisplayName;
-            userMap[username] = finalDisplayName;
-            localStorage.setItem("vigilant_users_map", JSON.stringify(userMap));
-
-            const userList = JSON.parse(localStorage.getItem("vigilant_registered_users") || "[]");
-            if (!userList.some((u: User) => u.email === cleanEmail)) {
-              userList.push(registeredUser);
-              localStorage.setItem("vigilant_registered_users", JSON.stringify(userList));
-            }
-          } catch (e) {}
-        }
-
-        localStorage.setItem("vigilant_user", JSON.stringify(registeredUser));
-        store.setCurrentUser(registeredUser);
-
-        this.setupCallbacks(bridge);
-        bridge.start_sync();
-        await this.syncRooms(bridge);
-        store.setSynced(true);
-
-        return registeredUser;
+        this.ensureCurrentOperation(generation);
+        session = bridge.export_session();
       }
-    } catch (error: any) {
-      if (error.message && error.message.includes("already exists")) {
-        throw error;
+      if (!session) throw new Error("Registration succeeded, but the bridge did not return a restorable session after sign-in.");
+      return await this.finishAuthentication(bridge, session, generation, storeName);
+    } catch (error) {
+      if (generation === this.authGeneration) {
+        store.setConnecting(false);
+        if (useMatrixStore.getState().connectionError === null) {
+          const message = error instanceof Error ? error.message : String(error);
+          store.setConnectionMode("error");
+          store.setSyncStatus("error");
+          store.setConnectionError({ phase: /WASM|bridge package/i.test(message) ? "wasm" : "auth", message, retryable: true });
+        }
       }
-      console.warn("WASM bridge registration failed, switching to local interactive mode:", error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (/already exists|M_USER_IN_USE/.test(message)) throw new Error("This homeserver already has that account. Try signing in.");
+      if (/M_FORBIDDEN|Registration/.test(message)) throw new Error("Registration is not permitted on this homeserver.");
+      if (/ECONNREFUSED|Failed to fetch|network/i.test(message)) throw new Error("Cannot reach the homeserver. Check your network connection.");
+      throw error instanceof Error ? error : new Error("Matrix registration failed.");
+    } finally {
+      if (generation === this.authGeneration) store.setConnecting(false);
     }
+  }
 
-    // Fallback mode when WASM bridge/homeserver is not active locally
-    const registeredUser: User = {
-      id: `user_${username}`,
-      name: finalDisplayName,
-      email: cleanEmail,
-      status: "online",
-    };
-
-    if (typeof window !== "undefined") {
+  async logout(): Promise<void> {
+    const store = useMatrixStore.getState();
+    ++this.authGeneration;
+    ++bridgeInitializationGeneration;
+    this.clearRoomRefreshTimers();
+    const bridge = bridgeInstance;
+    const failures: string[] = [];
+    let sessionKey: string | null = null;
+    try {
+      sessionKey = typeof window !== "undefined" ? sessionStorage.getItem(SESSION_KEY_STORAGE_KEY) : null;
+    } catch {}
+    const storeNameToClear = bridgeStoreName;
+    if (bridge) {
       try {
-        const userMap = JSON.parse(localStorage.getItem("vigilant_users_map") || "{}");
-        userMap[cleanEmail] = finalDisplayName;
-        userMap[username] = finalDisplayName;
-        localStorage.setItem("vigilant_users_map", JSON.stringify(userMap));
-
-        const userList = JSON.parse(localStorage.getItem("vigilant_registered_users") || "[]");
-        if (!userList.some((u: User) => u.email === cleanEmail)) {
-          userList.push(registeredUser);
-          localStorage.setItem("vigilant_registered_users", JSON.stringify(userList));
-        }
-      } catch (e) {}
+        bridge.stop_sync();
+      } catch (error) {
+        failures.push(`Matrix synchronization could not be stopped: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      try {
+        await bridge.logout();
+      } catch (error) {
+        failures.push(`Matrix remote logout failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      // Release the WASM binding so its IndexedDB connections can close before
+      // local stores are removed. Best effort: remote logout is authoritative.
+      try { bridge.free(); } catch {}
+    }
+    try {
+      if (typeof window !== "undefined") this.clearSessionCache();
+    } catch {
+      failures.push("The saved session could not be removed from this browser.");
+    } finally {
+      store.reset();
+      this.isInitialised = false;
+      bridgeInstance = null;
+      bridgeStoreName = null;
+      bridgeInitialization = null;
     }
 
-    localStorage.setItem("vigilant_user", JSON.stringify(registeredUser));
-    store.setCurrentUser(registeredUser);
-    this.loadMockData(store);
-    store.setSynced(true);
-    store.setConnecting(false);
+    // Clear the persistent session vault. The bridge has no store-deletion API,
+    // so its documented IndexedDB databases are removed at the browser layer.
+    if (sessionKey) {
+      try {
+        await deleteMatrixSession(sessionKey);
+      } catch (error) {
+        failures.push(`The persistent session could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+    if (storeNameToClear) await deleteBridgeStores(storeNameToClear);
+    if (failures.length > 0) throw new Error(failures.join(" "));
+  }
 
-    return registeredUser;
+  /**
+   * The bridge's sync loop ends on a network failure and does not restart by
+   * itself. Restarting it resumes delivery without reloading the page.
+   */
+  resumeSync(): void {
+    const bridge = bridgeInstance;
+    const store = useMatrixStore.getState();
+    if (!bridge || !store.currentUser) return;
+    try {
+      bridge.stop_sync();
+      bridge.start_sync();
+      store.setConnectionError(null);
+      store.setSyncStatus("initializing");
+    } catch (error) {
+      store.setSyncStatus("error");
+      store.setConnectionError({ phase: "sync", message: error instanceof Error ? error.message : String(error), retryable: true });
+    }
   }
 
   destroy() {
     this.isInitialised = false;
-    getBridgeInstance().then((bridge) => {
-      if (bridge) {
-        try {
-          bridge.stop_sync();
-        } catch (e) {
-          console.warn("WASM bridge stop sync error:", e);
-        }
-      }
-    });
+    this.clearRoomRefreshTimers();
   }
 
-  async logout() {
+  // ---------------------------------------------------------------------------
+  // Room management
+  // ---------------------------------------------------------------------------
+
+  async createRoom(
+    targetInput: string,
+    type: "channel" | "dm"
+  ): Promise<Room> {
     const store = useMatrixStore.getState();
-    try {
-      const bridge = await getBridgeInstance();
-      if (bridge) {
-        bridge.stop_sync();
-        await bridge.logout();
+    const bridge = this.requireAuthenticatedBridge();
+    const cleanInput = targetInput.trim();
+
+    if (type === "dm") {
+      const inputLower = cleanInput.toLowerCase();
+      // Check if a DM with this exact user already exists in store
+      const targetUser = store.users.find((u) => u.id.toLowerCase() === inputLower);
+
+      const targetId = targetUser?.id || cleanInput;
+      if (!isMatrixUserId(targetId)) {
+        throw new Error("Enter an exact Matrix user ID such as @name:server.org.");
       }
-    } catch (err) {
-      console.error("Error logging out of bridge session:", err);
-    } finally {
-      this.clearLocalSession();
-      store.reset();
-      this.isInitialised = false;
-    }
-  }
 
-  private clearLocalSession() {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("matrix_session");
-      localStorage.removeItem("vigilant_user");
-    }
-  }
+      const targetName = targetUser?.name || targetId;
 
-  async getRoomHistory(roomId: string, limit = 50) {
-    const store = useMatrixStore.getState();
-    try {
-      const bridge = await getBridgeInstance();
-      if (!bridge) return;
-
-      const rawHistory = await bridge.get_room_history(roomId, limit);
-      const history = JSON.parse(rawHistory);
-
-      const translatedMessages: Message[] = (history.messages || []).map((msg: any) => {
-        const senderLocal = msg.sender.split(":")[0].substring(1);
-        return {
-          id: `${msg.room_id}_${msg.timestamp}_${Math.random().toString(36).substring(2, 7)}`,
-          roomId: msg.room_id,
-          senderId: msg.sender,
-          senderName: senderLocal,
-          content: msg.body,
-          timestamp: msg.timestamp,
-          type: msg.message_type as "text" | "image" | "file",
-          isEncrypted: msg.message_uri !== null || msg.mime_type !== null,
-          fileName: msg.body.includes(".") ? msg.body : undefined,
-        };
+      // Check for existing DM in store
+      const existing = store.rooms.find((r) => {
+        if (r.type !== "dm") return false;
+        const memberLowers = r.members.map((m) => m.toLowerCase());
+        return (
+          memberLowers.includes(targetId.toLowerCase()) ||
+          r.directUserId?.toLowerCase() === targetId.toLowerCase()
+        );
       });
+      if (existing) return existing;
 
-      if (translatedMessages.length > 0) {
-        store.setMessages(roomId, translatedMessages);
-      }
-    } catch (err) {
-      console.error(`Failed to load room history for ${roomId}:`, err);
+      // Must reach bridge — no local fabrication
+      const roomId = await bridge.get_or_create_direct_message(targetId);
+      if (!isMatrixRoomId(roomId)) throw new Error("Matrix returned an invalid direct-message room ID.");
+
+      const newRoom: Room = {
+        id: roomId,
+        name: targetName,
+        type: "dm",
+        unreadCount: 0,
+        members: [],
+        memberListAvailable: false,
+        directUserId: targetId,
+        createdAt: Date.now(),
+      };
+
+      store.addRoom(newRoom);
+      store.setMessages(roomId, []);
+      void this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), () => bridgeInstance === bridge, true).catch(() => {});
+      return newRoom;
     }
-  }
 
-  createRoom(name: string, type: "channel" | "dm", topic?: string, isEncrypted = false): Room {
-    const store = useMatrixStore.getState();
-    const currentUser = store.currentUser;
-    const cleanTargetName = name.replace("#", "").trim();
-
-    // Check if DM room between these users already exists
-    if (type === "dm") {
-      const existingDM = store.rooms.find(
-        (r) => r.type === "dm" && (r.name.toLowerCase() === cleanTargetName.toLowerCase() || r.members.some(m => m.toLowerCase().includes(cleanTargetName.toLowerCase())))
-      );
-      if (existingDM) {
-        return existingDM;
-      }
-    }
-
-    const roomId = `room_${Math.random().toString(36).substring(2, 9)}`;
-
-    // Perform background creation attempt if WASM bridge is active
-    getBridgeInstance().then(async (bridge) => {
-      if (bridge) {
-        try {
-          if (type === "channel") {
-            const rId = await bridge.create_room(cleanTargetName);
-            await bridge.join_room(rId);
-          } else {
-            const targetUserId = cleanTargetName.includes(":") ? cleanTargetName : `@${cleanTargetName}:localhost`;
-            await bridge.get_or_create_direct_message(targetUserId);
-          }
-        } catch (e) {
-          console.warn("WASM bridge room creation skipped:", e);
-        }
-      }
-    });
-
-    // Lookup target user metadata for DM rooms
-    let membersList = currentUser ? [currentUser.id, currentUser.name] : [];
-    if (type === "dm") {
-      membersList.push(cleanTargetName);
-      const targetUserObj = store.users.find(
-        (u) => u.name.toLowerCase() === cleanTargetName.toLowerCase() || u.email.toLowerCase() === cleanTargetName.toLowerCase()
-      );
-      if (targetUserObj) {
-        membersList.push(targetUserObj.id, targetUserObj.name);
-      }
-    }
+    // Channel room creation — must reach bridge
+    const roomName = cleanInput.replace(/^#/, "").trim();
+    if (!roomName) throw new Error("Enter a channel name.");
+    const roomId = await bridge.create_room(roomName);
+    if (!isMatrixRoomId(roomId)) throw new Error("Matrix returned an invalid room ID.");
+    await bridge.join_room(roomId);
 
     const newRoom: Room = {
       id: roomId,
-      name: cleanTargetName,
-      topic: topic || "",
-      type,
-      unreadCount: 0,
-      members: Array.from(new Set(membersList)),
-      isEncrypted: isEncrypted || type === "dm",
-      createdAt: Date.now(),
+      name: roomName,
+      type: "channel",
+      members: [],
+      memberListAvailable: false,
     };
 
     store.addRoom(newRoom);
-
-    // Save to shared rooms in local storage
-    if (typeof window !== "undefined") {
-      try {
-        const sharedRooms: Room[] = JSON.parse(localStorage.getItem("vigilant_shared_rooms") || "[]");
-        if (!sharedRooms.some((r) => r.id === newRoom.id)) {
-          sharedRooms.push(newRoom);
-          localStorage.setItem("vigilant_shared_rooms", JSON.stringify(sharedRooms));
-        }
-      } catch (e) {}
-    }
-
     store.setMessages(roomId, []);
     return newRoom;
   }
 
-  leaveRoom(roomId: string) {
+  async leaveRoom(roomId: string): Promise<void> {
     const store = useMatrixStore.getState();
-    getBridgeInstance().then(async (bridge) => {
-      if (bridge) {
-        try {
-          await bridge.leave_room(roomId);
-        } catch (e) {
-          console.warn("WASM bridge leave room error:", e);
-        }
-      }
-    });
+    if (!isMatrixRoomId(roomId)) throw new Error("Enter a valid Matrix room ID.");
+    const bridge = this.requireAuthenticatedBridge();
+    await bridge.leave_room(roomId);
     store.leaveRoom(roomId);
   }
 
-  sendMessage(
+  async inviteUser(roomId: string, userId: string): Promise<void> {
+    if (!isMatrixRoomId(roomId) || !isMatrixUserId(userId)) throw new Error("Enter a valid Matrix room ID and user ID.");
+    const bridge = this.requireAuthenticatedBridge();
+    await bridge.invite_user(roomId, userId);
+  }
+
+  async joinRoom(roomIdOrAlias: string): Promise<Room> {
+    const target = roomIdOrAlias.trim();
+    if (!isMatrixRoomId(target) && !/^#[^:\s]+:.+$/.test(target)) {
+      throw new Error("Enter a valid Matrix room ID (!room:server) or room alias (#room:server).");
+    }
+    const bridge = this.requireAuthenticatedBridge();
+    const joinedId = await bridge.join_room(target);
+    const resolvedRoomId = isMatrixRoomId(joinedId) ? joinedId : (isMatrixRoomId(target) ? target : "");
+    if (!resolvedRoomId) {
+      throw new Error("Matrix joined the room but returned an invalid room ID.");
+    }
+    const store = useMatrixStore.getState();
+    store.removeInvitedRoom(resolvedRoomId);
+    await this.fetchRoomsFromBridge(bridge, useMatrixStore.getState(), () => bridgeInstance === bridge, true).catch(() => {});
+    const matched = useMatrixStore.getState().rooms.find((r) => r.id === resolvedRoomId);
+    if (matched) return matched;
+    const fallbackRoom: Room = {
+      id: resolvedRoomId,
+      name: resolvedRoomId,
+      type: "channel",
+      members: [],
+      memberListAvailable: false,
+    };
+    useMatrixStore.getState().addRoom(fallbackRoom);
+    return fallbackRoom;
+  }
+
+  async acceptInvitation(roomId: string): Promise<Room> {
+    if (!isMatrixRoomId(roomId)) throw new Error("Cannot accept an invitation with an invalid Matrix room ID.");
+    const inviteMeta = useMatrixStore.getState().invitedRooms.find((inv) => inv.roomId === roomId);
+    const room = await this.joinRoom(roomId);
+    if (inviteMeta?.isDirect && room.type !== "dm") {
+      const dmRoom: Room = {
+        ...room,
+        type: "dm",
+        name: inviteMeta.name || room.name,
+        directUserId: inviteMeta.inviter,
+        members: inviteMeta.inviter ? [inviteMeta.inviter] : room.members,
+      };
+      useMatrixStore.getState().setRooms(
+        useMatrixStore.getState().rooms.map((r) => (r.id === room.id ? dmRoom : r))
+      );
+      return dmRoom;
+    }
+    return room;
+  }
+
+  async declineInvitation(roomId: string): Promise<void> {
+    if (!isMatrixRoomId(roomId)) throw new Error("Cannot decline an invitation with an invalid Matrix room ID.");
+    const bridge = this.requireAuthenticatedBridge();
+    await bridge.leave_room(roomId);
+    useMatrixStore.getState().removeInvitedRoom(roomId);
+  }
+
+  async fetchInvitedRooms(quiet = false): Promise<void> {
+    const store = useMatrixStore.getState();
+    const bridge = bridgeInstance;
+    if (!bridge || !store.currentUser) return;
+    try {
+      const rawInvites = await bridge.list_invited_rooms();
+      const invites = parseInvitedRooms(rawInvites);
+      if (bridgeInstance === bridge && useMatrixStore.getState().currentUser?.id === store.currentUser.id) {
+        useMatrixStore.getState().setInvitedRooms(invites);
+      }
+    } catch (err) {
+      if (!quiet) throw err;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Messaging
+  // ---------------------------------------------------------------------------
+
+  async sendMessage(
     roomId: string,
     content: string,
     type: "text" | "image" | "file" = "text",
     fileName?: string,
     fileUrl?: string,
-    fileData?: Uint8Array
-  ) {
+    fileData?: Uint8Array,
+    mimeType?: string
+  ): Promise<string> {
     const store = useMatrixStore.getState();
     const currentUser = store.currentUser;
-
-    if (!currentUser) return;
-
-    const newMessage: Message = {
-      id: `msg_${Math.random().toString(36).substring(2, 9)}`,
-      roomId,
-      senderId: currentUser.id,
-      senderName: currentUser.name,
-      senderAvatar: currentUser.avatarUrl,
-      content,
-      timestamp: Date.now(),
-      type,
-      fileName,
-      fileUrl,
-      isEncrypted: store.rooms.find((r) => r.id === roomId)?.isEncrypted || false,
-    };
-
-    store.addMessage(roomId, newMessage);
-
-    // Save message to shared local storage across sessions
-    if (typeof window !== "undefined") {
-      try {
-        const roomKey = `vigilant_shared_messages_${roomId}`;
-        const existing: Message[] = JSON.parse(localStorage.getItem(roomKey) || "[]");
-        existing.push(newMessage);
-        localStorage.setItem(roomKey, JSON.stringify(existing));
-        window.dispatchEvent(new Event("vigilant_message_sent"));
-      } catch (e) {}
+    if (!currentUser) throw new Error("Sign in before sending a message.");
+    if (!isMatrixRoomId(roomId)) throw new Error("This is not a valid Matrix room ID.");
+    if (type === "text" && !content.trim()) throw new Error("Enter a message before sending.");
+    if (!store.rooms.some((room) => room.id === roomId)) {
+      throw new Error("This room is not available in your Matrix session.");
+    }
+    if (type !== "text" && (!fileData || !fileName)) {
+      throw new Error("The attachment could not be read. Please select it again.");
+    }
+    if (fileData && fileData.byteLength > 25 * 1024 * 1024) {
+      throw new Error("Attachments must be 25 MB or smaller.");
+    }
+    if (type === "image" && (!mimeType?.startsWith("image/") || mimeType === "image/svg+xml")) {
+      throw new Error("Only supported raster image attachments can be sent.");
+    }
+    const resolvedFileMime = type === "file" && fileName
+      ? inferSafeFileMime(fileName, mimeType)
+      : undefined;
+    if (type === "file" && !resolvedFileMime) {
+      throw new Error("This file type is not supported or is blocked for security reasons.");
+    }
+    const validationMime = type === "file" ? resolvedFileMime : mimeType;
+    if (fileData && validationMime && !mediaBytesMatchMime(fileData, validationMime)) {
+      throw new Error("The attachment content does not match its declared media type.");
     }
 
-    // Perform WASM bridge background send if active
-    getBridgeInstance().then(async (bridge) => {
-      if (bridge) {
+    try {
+      const bridge = this.requireAuthenticatedBridge();
+      if (type === "text") {
+        return await bridge.send_message(roomId, content);
+      } else if (type === "image" && fileData && fileName) {
+        const mime = safeMediaMime("image", mimeType);
+        if (!mime) throw new Error("Only JPEG, PNG, GIF, WebP, and AVIF image attachments are supported.");
+        return await bridge.send_image(roomId, fileData, fileName, mime);
+      } else if (type === "file" && fileData && fileName && resolvedFileMime) {
+        return await bridge.send_file(roomId, fileData, fileName, resolvedFileMime);
+      }
+      throw new Error("Unsupported Matrix message payload.");
+    } catch (e) {
+      throw new Error(`Message was not accepted by Matrix: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+
+  async sendTypingNotice(roomId: string, typing: boolean): Promise<void> {
+    if (!isMatrixRoomId(roomId)) throw new Error("This is not a valid Matrix room ID.");
+    const bridge = this.requireAuthenticatedBridge();
+    if (typeof bridge.send_typing_notice === "function") {
+      try {
+        await bridge.send_typing_notice(roomId, typing);
+      } catch (e) {
+        console.warn("[MatrixBridge] Failed to send typing notice:", e);
+      }
+    }
+  }
+
+  async markAsRead(roomId: string, eventId: string): Promise<void> {
+    if (!isMatrixRoomId(roomId)) throw new Error("This is not a valid Matrix room ID.");
+    if (!isMatrixEventId(eventId)) return;
+    const bridge = this.requireAuthenticatedBridge();
+    if (typeof bridge.mark_as_read === "function") {
+      try {
+        await bridge.mark_as_read(roomId, eventId);
+      } catch (e) {
+        console.warn("[MatrixBridge] Failed to mark event as read:", e);
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Room history and pagination — bridge only, no local fallback
+  // ---------------------------------------------------------------------------
+
+  async getRoomHistory(roomId: string, limit = 20) {
+    const store = useMatrixStore.getState();
+    if (!isMatrixRoomId(roomId)) {
+      throw new Error("Cannot load history for an invalid Matrix room ID.");
+    }
+    if (!store.rooms.some((room) => room.id === roomId)) throw new Error("This room is not available in your Matrix session.");
+
+    try {
+      const bridge = this.requireAuthenticatedBridge();
+      const raw = await bridge.get_room_history(roomId, limit);
+      const history = parseHistoryResponse(raw, roomId);
+      const toStoreMessage = (message: (typeof history.messages)[number]): Message => ({
+        id: stableMessageId(message),
+        eventId: message.eventId,
+        roomId: message.roomId,
+        senderId: message.senderId,
+        senderName: message.senderId.slice(1, message.senderId.indexOf(":")),
+        content: message.body,
+        timestamp: message.timestamp,
+        type: message.type,
+        fileName: message.type !== "text" ? message.body : undefined,
+        mediaSource: message.mediaSource,
+        mimeType: message.mimeType,
+      });
+      // Merge, never replace: a refetch after reconnecting can return an older
+      // page and must not drop messages that sync has already delivered.
+      store.prependMessages(roomId, history.messages.map(toStoreMessage));
+
+      // Bridge 0.1.6 can report "no more history" after a restored session while
+      // older events remain. Ask for one older page before believing it.
+      let hasMore = history.hasMore;
+      if (!hasMore) {
         try {
-          if (type === "text") {
-            await bridge.send_message(roomId, content);
-          } else if (type === "image" && fileData && fileName) {
-            const mimeType = fileName.endsWith(".png") ? "image/png" : "image/jpeg";
-            await bridge.send_image(roomId, fileData, fileName, mimeType);
-          } else if (type === "file" && fileData && fileName) {
-            await bridge.send_file(roomId, fileData, fileName, "application/pdf");
-          }
-        } catch (e) {
-          console.warn("WASM bridge message send error:", e);
+          const older = parseHistoryResponse(await bridge.load_more_history(roomId, limit), roomId);
+          store.prependMessages(roomId, older.messages.map(toStoreMessage));
+          hasMore = older.hasMore;
+        } catch {
+          hasMore = true; // keep "Load earlier messages" available to retry
         }
       }
-    });
+      store.setHasMoreMessages(roomId, hasMore);
+    } catch (err) {
+      throw new Error(`Could not load Matrix room history: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async loadMoreHistory(
+    roomId: string,
+    limit = 20
+  ): Promise<{ messages: Message[]; has_more: boolean }> {
+    const store = useMatrixStore.getState();
+    if (!isMatrixRoomId(roomId)) {
+      throw new Error("Cannot paginate an invalid Matrix room ID.");
+    }
+    if (!store.rooms.some((room) => room.id === roomId)) throw new Error("This room is not available in your Matrix session.");
+
+    try {
+      const bridge = this.requireAuthenticatedBridge();
+      let history;
+      let messages: Message[] = [];
+      // The bridge can hand back a page that is already on screen (the latest
+      // page was refetched since its cursor moved), so read on until something
+      // new arrives, the start is reached, or a few pages have been tried.
+      let endReports = 0;
+      for (let page = 0; page < 4; page += 1) {
+        const before = useMatrixStore.getState().messages[roomId]?.length ?? 0;
+        history = parseHistoryResponse(await bridge.load_more_history(roomId, limit), roomId);
+        messages = history.messages.map((message) => ({
+          id: stableMessageId(message),
+          eventId: message.eventId,
+          roomId: message.roomId,
+          senderId: message.senderId,
+          senderName: message.senderId.slice(1, message.senderId.indexOf(":")),
+          content: message.body,
+          timestamp: message.timestamp,
+          type: message.type,
+          fileName: message.type !== "text" ? message.body : undefined,
+          mediaSource: message.mediaSource,
+          mimeType: message.mimeType,
+        }));
+        if (messages.length > 0) store.prependMessages(roomId, messages);
+        const added = (useMatrixStore.getState().messages[roomId]?.length ?? 0) > before;
+        // As in getRoomHistory, "no more history" is only believed the second time.
+        if (!history.hasMore) endReports += 1;
+        if (endReports > 1 || (added && history.hasMore)) break;
+      }
+
+      const hasMore = history!.hasMore;
+      store.setHasMoreMessages(roomId, hasMore);
+      return { messages, has_more: hasMore };
+    } catch (err) {
+      throw new Error(`Could not load older Matrix messages: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  /**
+   * get_media() — Retrieve media bytes from an image or file message.
+   *
+   * `mediaSourceJson` must come directly from the `media_source` field
+   * of a JsMessage. Treat it as opaque bridge data — do not construct it manually.
+   */
+  async getMedia(mediaSourceJson: string): Promise<Uint8Array> {
+    try {
+      if (!mediaSourceJson.trim()) throw new Error("The Matrix media source is missing.");
+      const bridge = this.requireAuthenticatedBridge();
+      const bytes = await bridge.get_media(mediaSourceJson);
+      if (!(bytes instanceof Uint8Array)) throw new Error("The bridge returned invalid media data.");
+      if (bytes.byteLength > 25 * 1024 * 1024) throw new Error("Matrix media exceeds the 25 MB display limit.");
+      return bytes;
+    } catch (err) {
+      throw new Error(`Could not retrieve Matrix media: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEMPORARY DIRECT HTTP EXCEPTION — bridge 0.1.6 has no directory search
+  // method. Replace only after upstream ships and verifies that API.
+  // ---------------------------------------------------------------------------
+
+  async searchUsers(query: string, limit = 20): Promise<User[]> {
+    const trimmed = query.trim();
+    if (!trimmed) return [];
+    this.requireAuthenticatedBridge();
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 20;
+    const data = await this.fetchMatrix(
+      "/_matrix/client/v3/user_directory/search",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ search_term: trimmed, limit: safeLimit }),
+      },
+      "Matrix user directory search",
+    );
+    const results: User[] = normalizeDirectoryResponse(data);
+    useMatrixStore.getState().setUsers(results);
+    return results;
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEMPORARY DIRECT HTTP EXCEPTION — bridge 0.1.6 has no presence read or
+  // write methods. Replace after upstream verifies both capabilities.
+  // ---------------------------------------------------------------------------
+
+  async setUserPresence(
+    status: "online" | "busy" | "away" | "offline"
+  ): Promise<void> {
+    const store = useMatrixStore.getState();
+    const currentUser = store.currentUser;
+    if (!currentUser) throw new Error("Sign in before changing presence.");
+
+    // Send presence state to Matrix homeserver; update the UI only after acceptance.
+    const sessionData = this.getSessionData();
+    const targetUserId = sessionData.userId || currentUser.id;
+
+    if (!sessionData.accessToken || !isMatrixUserId(targetUserId)) throw new Error("No active Matrix session is available to update presence.");
+    const matrixPresence = status === "away" || status === "busy" ? "unavailable" : status;
+    const statusMessage = status === "busy" ? "Do Not Disturb" : status === "away" ? "Away" : "";
+    await this.fetchMatrix(
+      `/_matrix/client/v3/presence/${encodeURIComponent(targetUserId)}/status`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ presence: matrixPresence, status_msg: statusMessage }),
+      },
+      "Matrix presence update",
+    );
+    store.updateUserPresence(currentUser.id, matrixPresence, status, statusMessage || undefined);
+  }
+
+  async getUserPresence(userId: string): Promise<MatrixPresenceSnapshot> {
+    if (!isMatrixUserId(userId)) throw new Error("Enter a valid Matrix user ID to look up presence.");
+    const sessionData = this.getSessionData();
+    if (!sessionData.accessToken) throw new Error("No active Matrix session is available to look up presence.");
+    const payload = await this.fetchMatrix(
+      `/_matrix/client/v3/presence/${encodeURIComponent(userId)}/status`,
+      {},
+      "Matrix presence lookup",
+    );
+    const normalized = normalizePresenceResponse(payload);
+    const status = displayStatusForPresence(normalized.presence, normalized.statusMessage);
+    return { ...normalized, status };
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEMPORARY DIRECT HTTP EXCEPTION — bridge 0.1.6 cannot report whether a room
+  // has encryption enabled. Read-only; used to label the room honestly.
+  // ---------------------------------------------------------------------------
+
+  async getRoomEncryption(roomId: string): Promise<"encrypted" | "unencrypted" | "unknown"> {
+    const { accessToken } = this.getSessionData();
+    if (!accessToken || !isMatrixRoomId(roomId)) return "unknown";
+    try {
+      const response = await fetch(
+        `${configuredHomeserverUrl()}/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.encryption`,
+        { cache: "no-store", headers: { Authorization: `Bearer ${accessToken}` } },
+      );
+      const body = (await response.json().catch(() => null)) as { algorithm?: unknown; errcode?: unknown } | null;
+      if (response.ok) return typeof body?.algorithm === "string" ? "encrypted" : "unknown";
+      // Only a definite "no such state event" means the room is not encrypted.
+      return response.status === 404 && body?.errcode === "M_NOT_FOUND" ? "unencrypted" : "unknown";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // TEMPORARY DIRECT HTTP EXCEPTION — after a restored session the bridge's
+  // first sync long-polls for up to 30s before history can be read. Changing a
+  // private account-data entry makes the homeserver answer it at once.
+  // ---------------------------------------------------------------------------
+
+  private async wakeRestoredSync(): Promise<void> {
+    const { accessToken, userId } = this.getSessionData();
+    if (!accessToken || !userId) return;
+    try {
+      await fetch(
+        `${configuredHomeserverUrl()}/_matrix/client/v3/user/${encodeURIComponent(userId)}/account_data/app.vigilant.sync_wake`,
+        {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${accessToken}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ at: Date.now() }),
+        },
+      );
+    } catch {
+      // Best effort: without it, history simply arrives with the next sync.
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------
+
+  private async fetchMatrix(path: string, init: RequestInit, operation: string): Promise<unknown> {
+    const sessionData = this.getSessionData();
+    if (!sessionData.accessToken) throw new Error("Sign in to use Matrix directory and presence services.");
+    let response: Response;
+    try {
+      response = await fetch(`${configuredHomeserverUrl()}${path}`, {
+        cache: "no-store",
+        ...init,
+        headers: {
+          ...init.headers,
+          Authorization: `Bearer ${sessionData.accessToken}`,
+        },
+      });
+    } catch (error) {
+      throw new Error(`${operation} could not reach the homeserver: ${error instanceof Error ? error.message : "network request failed"}`);
+    }
+    if (!response.ok) {
+      if (response.status === 429) {
+        const retryAfter = response.headers.get("Retry-After");
+        throw new Error(`${operation} was rate limited${retryAfter ? `; retry after ${retryAfter} seconds` : "; wait before retrying"}.`);
+      }
+      throw new Error(`${operation} failed (${response.status}).`);
+    }
+    if (init.method === "PUT") return undefined;
+    try {
+      return await response.json() as unknown;
+    } catch {
+      throw new Error(`${operation} returned invalid JSON.`);
+    }
+  }
+
+  private getSessionData(): { accessToken?: string; userId?: string } {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = sessionStorage.getItem("matrix_session");
+      if (!raw) return {};
+      const parsed: unknown = JSON.parse(raw);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+      const session = parsed as Record<string, unknown>;
+      const tokens = typeof session.tokens === "object" && session.tokens !== null
+        ? session.tokens as Record<string, unknown>
+        : undefined;
+      const meta = typeof session.meta === "object" && session.meta !== null
+        ? session.meta as Record<string, unknown>
+        : undefined;
+      const accessToken = typeof tokens?.access_token === "string"
+        ? tokens.access_token
+        : typeof session.access_token === "string" ? session.access_token : undefined;
+      const userId = typeof session.user_id === "string"
+        ? session.user_id
+        : typeof meta?.user_id === "string" ? meta.user_id : undefined;
+      return { accessToken, userId: isMatrixUserId(userId) ? userId : undefined };
+    } catch {
+      return {};
+    }
+  }
+
+  private resolveCurrentUser(bridge: MatrixBridge, session: string): User {
+    if (typeof bridge.user_id === "function") {
+      const bridgeUserId = bridge.user_id();
+      if (bridgeUserId && isMatrixUserId(bridgeUserId)) {
+        return { id: bridgeUserId, name: bridgeUserId.slice(1, bridgeUserId.indexOf(":")) };
+      }
+    }
+    return this.userFromSession(session);
+  }
+
+  private userFromSession(session: string): User {
+    const parsed: unknown = JSON.parse(session);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      throw new Error("Matrix session did not contain a valid session object.");
+    }
+    const sessionObject = parsed as Record<string, unknown>;
+    const meta = typeof sessionObject.meta === "object" && sessionObject.meta !== null
+      ? sessionObject.meta as Record<string, unknown>
+      : undefined;
+    const userId = typeof sessionObject.user_id === "string"
+      ? sessionObject.user_id
+      : meta?.user_id;
+    if (typeof userId !== "string" || !isMatrixUserId(userId)) {
+      throw new Error("Matrix session did not contain a valid user ID.");
+    }
+    const localpart = userId.slice(1, userId.indexOf(":"));
+    return { id: userId, name: localpart };
   }
 }
 

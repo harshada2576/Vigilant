@@ -1,164 +1,164 @@
 import * as React from "react";
-import { ShieldCheck, FileText, Download, Copy, Check } from "lucide-react";
+import { Download, ExternalLink, FileText, Loader2 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { Avatar } from "./avatar";
+import { Modal } from "./modal";
+import { CopyButton } from "@/components/dashboard/CopyButton";
+import { matrixService } from "@/services/matrixService";
+import { detectSafeImageMime, fileTypeLabel, inferSafeFileMime, mediaBytesMatchMime, safeHttpUrl, safeMediaMime } from "@/services/matrixPayload.mjs";
 
 interface ChatBubbleProps {
   senderName: string;
-  senderAvatar?: string;
   content: string;
   timestamp: number;
   isMe: boolean;
-  isEncrypted?: boolean;
+  /** First message of a consecutive run from one sender. */
+  startsGroup: boolean;
+  showSender: boolean;
   type?: "text" | "image" | "file";
   fileName?: string;
   fileUrl?: string;
-  className?: string;
+  mediaSource?: string;
+  mimeType?: string;
 }
 
-export function ChatBubble({
-  senderName,
-  senderAvatar,
-  content,
-  timestamp,
-  isMe,
-  isEncrypted = false,
-  type = "text",
-  fileName,
-  fileUrl,
-  className,
-}: ChatBubbleProps) {
-  const [copied, setCopied] = React.useState(false);
+export function ChatBubble({ senderName, content, timestamp, isMe, startsGroup, showSender, type = "text", fileName, fileUrl, mediaSource, mimeType }: ChatBubbleProps) {
+  const [downloadedMedia, setDownloadedMedia] = React.useState<{ source: string; url: string; mime: string } | null>(null);
+  const safeFileUrl = safeHttpUrl(fileUrl);
+  const downloaded = downloadedMedia?.source === mediaSource ? downloadedMedia : null;
+  const resolvedUrl = safeFileUrl || downloaded?.url;
+  const [mediaState, setMediaState] = React.useState<{ source: string; error?: string } | null>(null);
+  const [mediaAttempt, setMediaAttempt] = React.useState(0);
+  const [preview, setPreview] = React.useState(false);
+  const loadingMedia = Boolean(mediaSource && !safeFileUrl && mediaState?.source !== mediaSource);
+  const mediaError = mediaState?.source === mediaSource ? mediaState?.error || "" : "";
 
-  const formatTime = (ts: number) => {
-    return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  React.useEffect(() => {
+    if (safeFileUrl || !mediaSource) return;
+    let isMounted = true;
+    let objectUrl: string | undefined;
+    matrixService.getMedia(mediaSource).then((bytes) => {
+      if (!isMounted) return;
+      try {
+        const supportedMime = type === "image"
+          ? (safeMediaMime("image", mimeType) || detectSafeImageMime(bytes))
+          : (safeMediaMime("file", mimeType) || inferSafeFileMime(fileName || "", mimeType));
+        if (!supportedMime || !mediaBytesMatchMime(bytes, supportedMime)) {
+          throw new Error("Matrix media content did not match a supported file type.");
+        }
+        const blob = new Blob([bytes.slice().buffer], { type: supportedMime });
+        objectUrl = URL.createObjectURL(blob);
+        setDownloadedMedia({ source: mediaSource, url: objectUrl, mime: supportedMime });
+        setMediaState({ source: mediaSource });
+      } catch {
+        setMediaState({ source: mediaSource, error: "This file could not be displayed." });
+      }
+    }).catch((error: unknown) => {
+      if (isMounted) {
+        setMediaState({ source: mediaSource, error: error instanceof Error ? error.message : "This file could not be loaded." });
+      }
+    });
+    return () => {
+      isMounted = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [safeFileUrl, mediaSource, mimeType, type, fileName, mediaAttempt]);
+
+  const retry = () => {
+    setMediaState(null);
+    setMediaAttempt((attempt) => attempt + 1);
   };
 
-  const formatFullTimestamp = (ts: number) => {
-    const date = new Date(ts);
-    const now = new Date();
-    const isToday =
-      date.getDate() === now.getDate() &&
-      date.getMonth() === now.getMonth() &&
-      date.getFullYear() === now.getFullYear();
-
-    const yesterday = new Date(now);
-    yesterday.setDate(now.getDate() - 1);
-    const isYesterday =
-      date.getDate() === yesterday.getDate() &&
-      date.getMonth() === yesterday.getMonth() &&
-      date.getFullYear() === yesterday.getFullYear();
-
-    const timeStr = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-
-    if (isToday) return `Today at ${timeStr}`;
-    if (isYesterday) return `Yesterday at ${timeStr}`;
-
-    const dateStr = date.toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" });
-    return `${dateStr} at ${timeStr}`;
-  };
-
-  const copyToClipboard = () => {
-    if (type === "text") {
-      navigator.clipboard.writeText(content);
-    } else if (fileName) {
-      navigator.clipboard.writeText(fileName);
-    }
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  };
+  const date = new Date(timestamp);
+  const time = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  // Only types the browser renders inertly are offered for opening in a tab.
+  const openable = downloaded && (downloaded.mime === "application/pdf" || downloaded.mime === "text/plain");
+  const caption = type === "image" && content && content !== fileName ? content : "";
 
   return (
-    <div
-      className={cn(
-        "group flex items-start gap-3.5 max-w-full px-4 py-3 hover:bg-muted/10 transition-colors duration-150 rounded-lg relative",
-        isMe && "flex-row-reverse",
-        className
-      )}
+    <article
+      aria-label={`${isMe ? "You" : senderName}, ${time}`}
+      className={cn("group flex flex-col", isMe ? "items-end" : "items-start", startsGroup ? "mt-4" : "mt-1")}
     >
-      {/* Avatar */}
-      <Avatar name={senderName} src={senderAvatar} size="sm" className="mt-0.5" />
-
-      {/* Message Box */}
-      <div className={cn("flex flex-col max-w-[75%]", isMe && "items-end")}>
-        {/* Header (Sender Name & Time) */}
-        <div className="flex items-center gap-2.5 mb-1.5">
-          <span className="text-sm font-semibold text-foreground/90">{senderName}</span>
-          <span className="text-xs text-muted-foreground cursor-help" title={formatFullTimestamp(timestamp)}>
-            {formatTime(timestamp)}
-          </span>
-          {isEncrypted && (
-            <span title="End-to-End Encrypted via Megolm">
-              <ShieldCheck className="size-4 text-primary" />
-            </span>
-          )}
-        </div>
-
-        {/* Content Bubble */}
+      {startsGroup && (
+        <p className="mb-1 px-1 text-xs text-muted-foreground">
+          {showSender && !isMe && <span className="mr-2 font-semibold text-foreground">{senderName}</span>}
+          <time dateTime={date.toISOString()} title={date.toLocaleString()}>{time}</time>
+        </p>
+      )}
+      <div className={cn("flex max-w-[88%] items-center gap-1 sm:max-w-[75%] xl:max-w-[36rem]", isMe && "flex-row-reverse")}>
         <div
+          title={date.toLocaleString()}
           className={cn(
-            "rounded-2xl px-4 py-2.5 text-base shadow-sm relative break-words whitespace-pre-wrap leading-relaxed transition-all",
-            isMe
-              ? "bg-primary text-primary-foreground rounded-tr-none"
-              : "bg-muted/20 text-foreground border border-border rounded-tl-none"
+            "min-w-0 rounded-[1.25rem] text-[15px] leading-relaxed",
+            type === "image" ? "p-1.5" : "px-4 py-2.5",
+            isMe ? "rounded-br-md bg-foreground text-background" : "rounded-bl-md bg-raised",
           )}
         >
-          {type === "text" && <p className="leading-normal">{content}</p>}
+          {type === "text" && <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{content}</p>}
 
           {type === "image" && (
-            <div className="flex flex-col gap-2.5">
-              {content && <p className="mb-1">{content}</p>}
-              <div className="overflow-hidden rounded-lg border border-border bg-black/20 max-w-xs sm:max-w-md max-h-64 flex items-center justify-center">
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img 
-                  src={fileUrl} 
-                  alt={fileName || "Image"} 
-                  className="w-full object-contain max-h-60 transition-transform duration-200 hover:scale-[1.01]" 
-                />
+            <figure>
+              <div className="flex min-h-40 w-[22rem] max-w-full items-center justify-center overflow-hidden rounded-2xl bg-muted">
+                {mediaError ? (
+                  <div role="alert" className="p-4 text-center text-sm">
+                    <p>{mediaError}</p>
+                    <button type="button" onClick={retry} className="mt-2 font-semibold underline underline-offset-4">Retry</button>
+                  </div>
+                ) : loadingMedia ? (
+                  <Loader2 className="size-5 animate-spin" aria-label="Loading image" />
+                ) : resolvedUrl ? (
+                  <button type="button" onClick={() => setPreview(true)} className="w-full" aria-label={`Preview ${fileName || "image"}`}>
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img src={resolvedUrl} alt={fileName || "Shared image"} className="max-h-80 w-full object-contain" />
+                  </button>
+                ) : (
+                  <p className="p-4 text-sm">Image unavailable</p>
+                )}
               </div>
-            </div>
+              {caption && <figcaption className="px-2.5 py-1.5">{caption}</figcaption>}
+            </figure>
           )}
 
           {type === "file" && (
-            <div className="flex items-center gap-3 bg-background/40 dark:bg-background/25 rounded-lg p-3 border border-border/80 min-w-[220px]">
-              <div className="p-2 bg-primary/10 rounded-md text-primary">
-                <FileText className="size-5.5" />
-              </div>
-              <div className="flex flex-col min-w-[110px] flex-1 max-w-[240px]">
-                <span className="text-sm font-medium truncate text-foreground" title={fileName}>
-                  {fileName}
-                </span>
-                <span className="text-[10px] text-muted-foreground uppercase tracking-wider font-semibold">PDF Document</span>
-              </div>
-              <a
-                href={fileUrl || "#"}
-                download={fileName || "document.pdf"}
-                className="p-1.5 hover:bg-muted/50 rounded-md text-muted-foreground hover:text-foreground transition-colors shrink-0"
-                title={`Download ${fileName || "document.pdf"}`}
-              >
-                <Download className="size-4.5" />
-              </a>
+            <div className="flex w-[20rem] max-w-full items-center gap-3">
+              <span className={cn("flex size-11 shrink-0 items-center justify-center rounded-xl", isMe ? "bg-background/15" : "bg-muted")}>
+                {loadingMedia ? <Loader2 className="size-5 animate-spin" aria-hidden="true" /> : <FileText className="size-5" aria-hidden="true" />}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate font-semibold" title={fileName}>{fileName || "Attachment"}</span>
+                <span className="block text-xs opacity-70">{mediaError || (loadingMedia ? "Loading…" : fileTypeLabel(mimeType, fileName))}</span>
+                {mediaError && <button type="button" onClick={retry} className="text-xs font-semibold underline underline-offset-4">Retry</button>}
+              </span>
+              {openable && (
+                <a href={resolvedUrl} target="_blank" rel="noopener noreferrer" className="p-2" aria-label={`Open ${fileName}`} title="Open">
+                  <ExternalLink className="size-4" />
+                </a>
+              )}
+              {resolvedUrl && (
+                <a href={resolvedUrl} download={fileName || "attachment"} className="p-2" aria-label={`Download ${fileName || "attachment"}`} title="Download">
+                  <Download className="size-4" />
+                </a>
+              )}
             </div>
           )}
         </div>
+        <CopyButton
+          value={type === "text" ? content : fileName || ""}
+          label={type === "text" ? "Copy message" : "Copy file name"}
+          className="opacity-0 focus-visible:opacity-100 group-hover:opacity-100 max-sm:hidden"
+        />
       </div>
 
-      {/* Quick Actions overlay on hover */}
-      <div
-        className={cn(
-          "absolute top-3 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center gap-0.5 bg-card border border-border rounded-lg p-0.5 shadow-md z-10",
-          isMe ? "left-4" : "right-4"
-        )}
-      >
-        <button
-          onClick={copyToClipboard}
-          className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-          title={type === "text" ? "Copy message text" : "Copy file name"}
-        >
-          {copied ? <Check className="size-4 text-emerald-500" /> : <Copy className="size-4" />}
-        </button>
-      </div>
-    </div>
+      {preview && resolvedUrl && (
+        <Modal isOpen onClose={() => setPreview(false)} title={fileName || "Image"} className="w-[min(60rem,calc(100vw-1.5rem))]!">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src={resolvedUrl} alt={fileName || "Shared image"} className="mx-auto max-h-[65dvh] object-contain" />
+          <a href={resolvedUrl} download={fileName || "image"} className="pill pill-line mt-4">
+            <Download className="size-4" aria-hidden="true" /> Download
+          </a>
+        </Modal>
+      )}
+    </article>
   );
 }
 export default ChatBubble;

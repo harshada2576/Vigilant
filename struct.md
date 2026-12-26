@@ -1,13 +1,15 @@
-Vigilant/         
-│
-├── docker-compose.yml     <-- Your Task 1 Infra (Synapse, Postgres, MinIO)
-├── synapse/               
-│
-└── matrix-sdk-bridge/           <-- Your Rust WASM Backend Library (Tasks 2-8)
-    ├── Cargo.toml         
-    └── src/
-        ├── lib.rs         <-- Where you export functions to JS
-        ├── auth.rs        <-- Task 3 (Register, Login, Logout)
-        ├── messaging.rs   <-- Task 4 & 6 (Send/Receive, DMs, History)
-        ├── rooms.rs       <-- Task 5 (Create, Join, Leave)
-        └── storage.rs     <-- Task 7 (MinIO/File uploads)
+Vigilant/
+├── docker-compose.yml                 # PostgreSQL 17 & Matrix Synapse services
+├── homeserver.yaml.example            # Safe template for local Synapse configuration
+├── synapse/                           # Local Synapse runtime data (secrets & DB gitignored)
+├── frontend/                          # Next.js 16 application & Matrix WASM integration
+│   ├── public/                        # Static assets, product previews & WASM binary
+│   ├── src/
+│   │   ├── app/                       # App Router (/, /login, /register, /security, /dashboard/*)
+│   │   ├── components/                # UI primitives, landing, auth, brand, motion & dashboard
+│   │   ├── lib/                       # Homeserver config, online status & utilities
+│   │   ├── services/                  # matrixService.ts, payload validators & IndexedDB session vault
+│   │   ├── store/                     # Zustand state (matrixStore.ts)
+│   │   └── types/                     # TypeScript domain contracts
+│   └── tests/                         # Node unit tests (matrixPayload & matrixSessionPayload)
+└── docs/                              # Architecture, integration, testing & deployment docs
